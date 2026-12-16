@@ -25,9 +25,26 @@
 #include <ui/GraphicBufferMapper.h>
 #include <utils/Mutex.h>
 #include <linux/errno.h>
+#include <atomic>
+
+#ifndef NELEM
+#define NELEM(x) ((int)(sizeof(x) / sizeof((x)[0])))
+#endif
+
+/* Vendor-private gralloc usage flag requesting an NV12 buffer for the
+ * video encoder; paired with the 0x102 pixel format below. */
+#define GRALLOC_USAGE_VIDEO_ENCODER 0x00010000
+/* HAL_PIXEL_FORMAT_NV12 equivalent used by the Samsung gralloc/camera
+ * pipeline (no upstream name exists for it). */
+#define HAL_PIXEL_FORMAT_EXYNOS_NV12 0x102
 
 #define MAX_SIZES_CNT 40
 #define NSEC_PER_33MSEC 33000000LL
+
+/* Upper bounds for the HAL1 handshake waits.  Without them a single
+ * missed HAL1 callback hangs the camera service thread forever. */
+#define PREVIEW_FRAME_TIMEOUT_MS 3000
+#define JPEG_CAPTURE_TIMEOUT_MS  10000
 
 using ::android::hardware::camera::common::helper::CameraParameters;
 using ::android::hardware::camera::common::helper::CameraMetadata;
@@ -42,16 +59,64 @@ typedef struct {
     camera3_device_t base;
     camera_device_t *hal1_device;
     const camera3_callback_ops_t *callback_ops;
-    uint8_t focus_state;
+    int camera_id;
+    /* focus_state, buffer_size and jpeg_size are written from the HAL1
+     * callback thread and read from the capture request thread.
+     * Atomics (with acquire/release semantics) rather than volatile,
+     * which is not a synchronization primitive on ARM. */
+    std::atomic<uint8_t> focus_state;
 
-    int buffer_size;
-    int jpeg_size;
+    std::atomic<int> buffer_size;
+    std::atomic<int> jpeg_size;
     uint8_t* buffer;
     uint8_t* jpeg;
 
+    /* Set to 1 in hal1_data_callback() when a preview frame has been
+     * copied into adapter->buffer; polled (and cleared before consuming)
+     * in process_capture_request(). */
+    std::atomic<int> preview_frame_ready;
+
+    /* Protected by hal1_buffer_lock: written in configure_streams(),
+     * read in process_capture_request() and hal1_data_callback(). */
     int stream_width;
     int stream_height;
+
+    /* Allocated capacities of buffer/jpeg.  Written from the
+     * configure path only, read from the HAL1 callback thread to
+     * bounds-check incoming frames. */
+    int buffer_capacity;
+    int jpeg_capacity;
+
+    /* Set by camera3_flush(); cleared by camera3_configure_streams().
+     * Lets process_capture_request() fail fast instead of stalling on
+     * the HAL1 handshake timeouts after a flush. */
+    std::atomic<bool> flushed;
 } adapter_camera3_device_t;
+
+/* Serializes HAL1 callback-thread access to adapter->buffer/jpeg against
+ * configure_streams()/close() freeing or reallocating them. */
+static Mutex hal1_buffer_lock;
+
+/* Per-device registry so HAL1 callbacks can find their adapter from the
+ * `user` pointer (the HAL1 device) instead of a global singleton.
+ * All gts2 variants have exactly 2 cameras (front/back), no torch. */
+static adapter_camera3_device_t *camera_adapters[2] = { NULL, NULL };
+
+static int cam_index(int camera_id)
+{
+    if (camera_id >= 0 && camera_id < NELEM(camera_adapters))
+        return camera_id;
+    ALOGW("HAL3on1: invalid camera_id %d, clamping to 0", camera_id);
+    return 0;
+}
+
+static adapter_camera3_device_t *adapter_for_hal1(const void *user)
+{
+    for (int i = 0; i < NELEM(camera_adapters); ++i)
+        if (camera_adapters[i] && camera_adapters[i]->hal1_device == user)
+            return camera_adapters[i];
+    return NULL;
+}
 
 #define HAL1_CALL(hal1_device, func, ...) ({ \
     hal1_device->ops->func(hal1_device, ##__VA_ARGS__); \
@@ -68,6 +133,7 @@ struct CameraMemory {
     void* data;
     camera_memory_t mem;
     int fd;
+    bool owns_fd;
 };
 
 typedef struct {
@@ -76,8 +142,6 @@ typedef struct {
 } adapter_camera_module_callbacks_t;
 
 static adapter_camera_module_callbacks_t adapter_callbacks;
-
-adapter_camera3_device_t *hal3on1_dev;
 
 adapter_config_t properties = {
     .use_memfd = false,
@@ -170,42 +234,73 @@ void hal1_data_callback(int32_t msg_type,
                         const camera_memory_t *data, unsigned int index,
                         camera_frame_metadata_t *metadata, void *user)
 {
-    adapter_camera3_device_t* adapter = hal3on1_dev;
+    Mutex::Autolock lock(hal1_buffer_lock);
+    adapter_camera3_device_t *adapter = adapter_for_hal1(user);
 
-    if (!data || !adapter || !adapter->buffer) {
+    if (!data || !adapter) {
         ALOGE("Error: Invalid preview callback data or adapter\n");
         return;
     }
     switch (msg_type) {
     case CAMERA_MSG_PREVIEW_FRAME:
+        if (!adapter->buffer) {
+            ALOGE("Error: preview buffer not allocated\n");
+            return;
+        }
+        if ((size_t)adapter->buffer_capacity < data->size) {
+            /* The HAL1 preview size must not exceed what
+             * configure_streams() allocated; drop instead of
+             * overflowing the heap. */
+            ALOGE("Error: preview frame (%zu bytes) exceeds buffer capacity (%d), dropping\n",
+                  data->size, adapter->buffer_capacity);
+            return;
+        }
         memcpy(adapter->buffer, data->data, data->size);
         adapter->buffer_size = data->size;
-        adapter->preview_frame_ready = 1;
+        /* Release-store so the request thread's acquire load in
+         * wait_for() observes the memcpy above. */
+        adapter->preview_frame_ready.store(1, std::memory_order_release);
 
         break;
 
     case CAMERA_MSG_COMPRESSED_IMAGE:
-        memcpy(adapter->jpeg, data->data, data->size);
-        adapter->jpeg_size = data->size;
-
-        while (adapter->jpeg_size != 0) {
-            usleep(100);
+        if (!adapter->jpeg) {
+            ALOGE("Error: JPEG buffer not allocated\n");
+            return;
         }
+        if ((size_t)adapter->jpeg_capacity < data->size) {
+            /* A noisy frame can produce a JPEG larger than the
+             * 2 bytes/pixel estimate; grow the buffer to fit. */
+            uint8_t *new_jpeg = (uint8_t *)realloc(adapter->jpeg, data->size);
+            if (!new_jpeg) {
+                ALOGE("Error: failed to grow JPEG buffer to %zu bytes, dropping\n",
+                      data->size);
+                return;
+            }
+            adapter->jpeg = new_jpeg;
+            adapter->jpeg_capacity = data->size;
+        }
+        memcpy(adapter->jpeg, data->data, data->size);
+        adapter->jpeg_size.store(data->size, std::memory_order_release);
 
+        /* Do not spin here waiting for the request thread to consume the
+         * JPEG: that would stall this (shared) HAL1 callback thread and
+         * with it every preview frame.  If the request thread times out
+         * or is torn down, it resets jpeg_size itself. */
         break;
     }
 }
 
 void process_camera_frame(void* buffer, size_t size, nsecs_t timestamp)
 {
-    ALOGE("Processing frame of size: %zu at timestamp: %lld\n", size, (long long)timestamp);
+    ALOGV("Processing frame of size: %zu at timestamp: %lld\n", size, (long long)timestamp);
 }
 
 void hal1_data_timestamp_callback(nsecs_t timestamp, int32_t msg_type,
                                   const camera_memory_t* data, unsigned index, void* user)
 {
     if (msg_type == CAMERA_MSG_VIDEO_FRAME) {
-        ALOGE("Received video frame with timestamp: %lld ns, buffer index: %u\n",
+        ALOGV("Received video frame with timestamp: %lld ns, buffer index: %u\n",
               (long long)timestamp, index);
 
         if (data && data->data)
@@ -222,9 +317,13 @@ void release_memory(camera_memory_t* memory)
     if (memory) {
         CameraMemory* cameraMem = static_cast<CameraMemory*>(memory->handle);
         if (cameraMem) {
-            if (cameraMem->data) {
+            if (cameraMem->data && cameraMem->data != MAP_FAILED) {
                 munmap(cameraMem->data, cameraMem->mem.size);
             }
+            /* Only close fds we allocated ourselves; a fd passed in by
+             * HAL1 is still owned by the caller. */
+            if (cameraMem->owns_fd && cameraMem->fd >= 0)
+                close(cameraMem->fd);
             free(cameraMem);
         }
     }
@@ -240,7 +339,14 @@ camera_memory_t* get_memory(int fd, size_t buf_size, uint_t num_bufs, void* user
         return nullptr;
     }
 
-    size_t total_size = buf_size * num_bufs;
+    size_t total_size;
+    if (__builtin_mul_overflow(buf_size, (size_t)num_bufs, &total_size)) {
+        ALOGE("Error: buffer size overflow %zu * %u", buf_size, num_bufs);
+        free(cameraMem);
+        return nullptr;
+    }
+    bool owns_fd = false;
+
     if (fd < 0) {
         if (properties.use_memfd)
             fd = memfd_create("CameraHeap", 0);
@@ -248,27 +354,28 @@ camera_memory_t* get_memory(int fd, size_t buf_size, uint_t num_bufs, void* user
             fd = ashmem_create_region("CameraHeap", total_size);
 
         if (fd < 0) {
-            ALOGE("Error: Failed to create memfd.");
+            ALOGE("Error: Failed to create shared memory region.");
             free(cameraMem);
             return nullptr;
         }
         ftruncate(fd, total_size);
+        owns_fd = true;
     }
 
     cameraMem->fd = fd;
+    cameraMem->owns_fd = owns_fd;
     cameraMem->data = mmap(nullptr, total_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 
     if (cameraMem->data == MAP_FAILED) {
-        ALOGW("Warning: Failed to mmap memfd region: %s, trying to alloc and swap new fd (%d)",
-              strerror(errno), fd);
-
-        int newfd = memfd_create("CameraHeap", 0);
-
-        cameraMem->data = mmap(nullptr, total_size, PROT_READ | PROT_WRITE, MAP_SHARED,
-                               dup2(dup(newfd), fd), 0);
-
-        if (cameraMem->data == MAP_FAILED)
-            ALOGE("Error: Failed to mmap new memfd: %s", strerror(errno));
+        /* The old fallback created an unftruncate'd (0-size) memfd and
+         * still returned a camera_memory_t with data == MAP_FAILED,
+         * which HAL1 would memcpy into.  Fail cleanly instead. */
+        ALOGE("Error: Failed to mmap %zu bytes (fd %d): %s",
+              total_size, fd, strerror(errno));
+        if (owns_fd)
+            close(fd);
+        free(cameraMem);
+        return nullptr;
     }
 
     cameraMem->mem.data = cameraMem->data;
@@ -281,6 +388,16 @@ camera_memory_t* get_memory(int fd, size_t buf_size, uint_t num_bufs, void* user
 
 void hal1_notify_callback(int32_t msg_type, int32_t ext1, int32_t ext2, void* user)
 {
+    /* Take the same lock close() holds while clearing the registry and
+     * freeing the adapter, so a late notify can't touch freed memory. */
+    Mutex::Autolock lock(hal1_buffer_lock);
+    adapter_camera3_device_t *adapter = adapter_for_hal1(user);
+
+    if (!adapter) {
+        ALOGE("Notify callback after device close (msg %d), ignoring\n", msg_type);
+        return;
+    }
+
     switch (msg_type) {
     case CAMERA_MSG_ERROR:
         switch (ext1) {
@@ -298,20 +415,20 @@ void hal1_notify_callback(int32_t msg_type, int32_t ext1, int32_t ext2, void* us
 
     case CAMERA_MSG_FOCUS:
         if (ext1 == true)
-            hal3on1_dev->focus_state = ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED;
+            adapter->focus_state = ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED;
         else
-            hal3on1_dev->focus_state = ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
+            adapter->focus_state = ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
         break;
 
     case CAMERA_MSG_SHUTTER:
-        ALOGE("!!!!!!!!!!!!! Camera Shutter: Shutter fired.\n");
+        ALOGV("Camera Shutter: Shutter fired.\n");
         break;
 
     case CAMERA_MSG_FOCUS_MOVE:
         if (ext1 == true)
-            hal3on1_dev->focus_state = ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN;
+            adapter->focus_state = ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN;
         else
-            hal3on1_dev->focus_state = ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN;
+            adapter->focus_state = ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN;
         break;
 
     case CAMERA_MSG_ZOOM:
@@ -332,12 +449,46 @@ static int camera3_close(hw_device_t *device)
     adapter_camera3_device_t *adapter_dev = (adapter_camera3_device_t *)device;
 
     if (adapter_dev->hal1_device) {
+        /* Quiesce HAL1 before tearing anything down. */
+        HAL1_CALL(adapter_dev->hal1_device, cancel_picture);
+        HAL1_CALL(adapter_dev->hal1_device, stop_preview);
+    }
+
+    /* Remove from the registry first so late HAL1 callbacks bail out,
+     * then take the same lock the callbacks use before freeing the
+     * buffers they may still be copying into. */
+    {
+        Mutex::Autolock lock(hal1_buffer_lock);
+        for (int i = 0; i < NELEM(camera_adapters); ++i)
+            if (camera_adapters[i] == adapter_dev)
+                camera_adapters[i] = NULL;
+
+        free(adapter_dev->buffer);
+        adapter_dev->buffer = NULL;
+        adapter_dev->buffer_size = 0;
+        adapter_dev->buffer_capacity = 0;
+        free(adapter_dev->jpeg);
+        adapter_dev->jpeg = NULL;
+        adapter_dev->jpeg_size = 0;
+        adapter_dev->jpeg_capacity = 0;
+    }
+
+    if (adapter_dev->hal1_device) {
         adapter_dev->hal1_device->common.close((hw_device_t *)adapter_dev->hal1_device);
     }
 
+    int closed_id = adapter_dev->camera_id;
     free(adapter_dev);
-    hal3on1_dev = NULL;
-    current_camera_id = -1;
+    // Keep current_camera_id consistent when multiple cameras are open
+    if (current_camera_id == closed_id) {
+        current_camera_id = -1;
+        for (int i = 0; i < NELEM(camera_adapters); ++i) {
+            if (camera_adapters[i]) {
+                current_camera_id = camera_adapters[i]->camera_id;
+                break;
+            }
+        }
+    }
 
     return NO_ERROR;
 }
@@ -350,26 +501,47 @@ static int camera3_initialize(const struct camera3_device *dev,
                               const camera3_callback_ops_t *callback_ops)
 {
     adapter_camera3_device_t *adapter_dev = (adapter_camera3_device_t *)dev;
+
+    if (!adapter_dev || !callback_ops)
+        return -EINVAL;
+
     adapter_dev->callback_ops = callback_ops;
 
     return NO_ERROR;
 }
 
-static CameraParameters current_params;
+/* Parameter diffs are kept per camera so back/front sessions do not
+ * poison each other's prev/current state. */
+static CameraParameters current_params[2];
+static CameraParameters previous_params[2];
 
 static int camera3_configure_streams(const struct camera3_device *dev, camera3_stream_configuration_t* stream_config)
 {
     Mutex::Autolock lock(hal3on1_lock);
     adapter_camera3_device_t *adapter = (adapter_camera3_device_t *)dev;
+    if (!adapter || !stream_config) {
+        return -EINVAL;
+    }
     camera_device_t* hal1_device = adapter->hal1_device;
+    int cam = (adapter->camera_id >= 0) ? adapter->camera_id : current_camera_id;
+    CameraParameters &current_params = ::current_params[cam_index(cam)];
 
     if (!hal1_device) {
         return -ENODEV;
     }
 
+    /* Stop any preview/capture running from a previous configuration
+     * before the frame buffers are reallocated, so HAL1 callbacks
+     * cannot race with the free() below (the free itself is done under
+     * hal1_buffer_lock, which the callbacks also hold). */
+    HAL1_CALL(hal1_device, cancel_picture);
+    HAL1_CALL(hal1_device, stop_preview);
+    adapter->flushed = false;
+
     char *settings = HAL1_CALL(hal1_device, get_parameters);
     CameraParameters preview_params;
     preview_params.unflatten(String8(settings));
+    free(settings);
 
     ALOGI("----------------------------");
     ALOGI("| Configuring streams:");
@@ -391,46 +563,86 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
 
             switch (stream->format) {
 
-            case HAL_PIXEL_FORMAT_BLOB:
-                adapter->jpeg = (uint8_t*)malloc((stream->width * stream->height)*2);
+            case HAL_PIXEL_FORMAT_BLOB: {
+                int64_t jpeg_alloc64 = (int64_t)stream->width * stream->height * 2;
+                if (jpeg_alloc64 <= 0 || jpeg_alloc64 > INT32_MAX) {
+                    ALOGE("Invalid JPEG buffer dimensions %ux%u", stream->width, stream->height);
+                    return -EINVAL;
+                }
+                int jpeg_alloc = (int)jpeg_alloc64;
+
+                Mutex::Autolock lock(hal1_buffer_lock);
+                free(adapter->jpeg);
+                adapter->jpeg = (uint8_t*)malloc(jpeg_alloc);
+                if (!adapter->jpeg) {
+                    ALOGE("Failed to allocate %d byte JPEG buffer", jpeg_alloc);
+                    adapter->jpeg_capacity = 0;
+                    return -ENOMEM;
+                }
+                adapter->jpeg_capacity = jpeg_alloc;
+                adapter->jpeg_size = 0;
 
                 preview_params.set("picture-format", "jpeg");
                 preview_params.setPictureSize(stream->width, stream->height);
                 break;
+            }
 
             case HAL_PIXEL_FORMAT_YCbCr_420_888:
-                // Override format for legacy gralloc
-                stream->format = HAL_PIXEL_FORMAT_YCrCb_420_SP;
-                break;
-
             case HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED:
                 // Override format for legacy gralloc
                 stream->format = HAL_PIXEL_FORMAT_YCrCb_420_SP;
 
-                if (stream->width > adapter->stream_width &&
-                    stream->height > adapter->stream_height) {
-                    adapter->stream_width = stream->width;
-                    adapter->stream_height = stream->height;
-                    preview_params.setPreviewSize(stream->width, stream->height);
+                /* Both formats are served from the HAL1 preview stream,
+                 * so both must drive the preview size selection.  A
+                 * YCbCr_420_888-only session would otherwise leave
+                 * stream_width/height at 0 and allocate a 0-byte frame
+                 * buffer, which the preview callback would then overflow.
+                 * stream_width/height are protected by hal1_buffer_lock. */
+                {
+                    Mutex::Autolock l(hal1_buffer_lock);
+                    if (stream->width > adapter->stream_width &&
+                        stream->height > adapter->stream_height) {
+                        adapter->stream_width = stream->width;
+                        adapter->stream_height = stream->height;
+                        preview_params.setPreviewSize(stream->width, stream->height);
+                    }
+                    if (stream->width < adapter->stream_width &&
+                        stream->height < adapter->stream_height) {
+                        stream->width = adapter->stream_width;
+                        stream->height = adapter->stream_height;
+                    }
                 }
 
-                if (stream->width < adapter->stream_width &&
-                    stream->height < adapter->stream_height) {
-                    stream->width = adapter->stream_width;
-                    stream->height = adapter->stream_height;
-                }
-
-                if (stream->usage == 0x00010000)
-                    stream->format = 0x102;
+                if (stream->usage == GRALLOC_USAGE_VIDEO_ENCODER)
+                    stream->format = HAL_PIXEL_FORMAT_EXYNOS_NV12;
 
                 break;
             }
         }
     }
 
-    adapter->buffer_size = adapter->stream_width * adapter->stream_height * 3 / 2;  // For YUV420
-    adapter->buffer = (uint8_t*)malloc(adapter->buffer_size);
+    {
+        Mutex::Autolock l(hal1_buffer_lock);
+        adapter->buffer_size = adapter->stream_width * adapter->stream_height * 3 / 2;  // For YUV420
+        if (adapter->buffer_size <= 0) {
+            ALOGE("No preview-sized output stream configured (%dx%d)",
+                  adapter->stream_width, adapter->stream_height);
+            return -EINVAL;
+        }
+    }
+    {
+        Mutex::Autolock lock(hal1_buffer_lock);
+        free(adapter->buffer);
+        adapter->buffer = (uint8_t*)malloc(adapter->buffer_size);
+        if (!adapter->buffer) {
+            ALOGE("Failed to allocate %d byte preview buffer", adapter->buffer_size);
+            adapter->buffer_capacity = 0;
+            return -ENOMEM;
+        }
+        adapter->buffer_capacity = adapter->buffer_size;
+    }
     adapter->preview_frame_ready = 0;
+    adapter->jpeg_size = 0;
 
     ALOGE("----------------------------");
 
@@ -449,7 +661,6 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
 
     preview_params.set("preview-fps-range", "12000,30000");
     preview_params.set("preview-frame-rate", "30");
-    preview_params.set("preview-format", "yuv420sp");
     preview_params.set("preview-flip", "off");
     preview_params.set("preview-format", "nv21");
     preview_params.set("video-size", "1920x1080");
@@ -470,7 +681,6 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
     preview_params.set("jpeg-thumbnail-quality", "85");
     preview_params.set("iso", "auto");
 
-    HAL1_CALL(hal1_device, set_parameters, preview_params.flatten());
     int rc = HAL1_CALL(hal1_device, set_parameters, preview_params.flatten());
     if (rc != NO_ERROR)
         ALOGE("HAL1 set_parameters failed: %d - check parameter keys/values "
@@ -478,6 +688,8 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
 
     current_params = preview_params;
 
+    /* Callbacks receive the HAL1 camera_device_t* as `user`; they use it
+     * to look up their adapter in camera_adapters[]. */
     HAL1_CALL(hal1_device, set_callbacks, hal1_notify_callback, hal1_data_callback, hal1_data_timestamp_callback, get_memory, hal1_device);
     HAL1_CALL(hal1_device, enable_msg_type, CAMERA_MSG_PREVIEW_FRAME);
     HAL1_CALL(hal1_device, enable_msg_type, CAMERA_MSG_FOCUS);
@@ -494,26 +706,34 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
     HAL1_CALL(hal1_device, set_preview_window, (struct preview_stream_ops *)NULL);
 
     rc = HAL1_CALL(hal1_device, start_preview);
-    if (rc != NO_ERROR)
+    if (rc != NO_ERROR) {
         ALOGE("HAL1 start_preview failed: %d", rc);
+        /* Without preview there is no frame source and every request
+         * would time out; report the failure instead of pretending the
+         * configuration succeeded. */
+        return rc;
+    }
 
     return NO_ERROR;
 }
 
 static const camera_metadata_t* camera3_construct_default_request_settings(const struct camera3_device *device, int template_type)
 {
+    if (!device) return nullptr;
+    const adapter_camera3_device_t *adapter = (const adapter_camera3_device_t *)device;
+    // Use per-device camera_id when available, fallback to global for legacy callers
+    int cam_for_settings = (adapter->camera_id >= 0) ? adapter->camera_id : current_camera_id;
     CameraMetadata settings;
 
     static const uint8_t request_type = ANDROID_REQUEST_TYPE_CAPTURE;
     settings.update(ANDROID_REQUEST_TYPE, &request_type, 1);
     int32_t default_request_id = 0;
     settings.update(ANDROID_REQUEST_ID, &default_request_id, 1);
-    static uint8_t jpeg_quality = 95;
-
     uint8_t control_intent = 0;
     uint8_t focus_mode = ANDROID_CONTROL_AF_MODE_AUTO;
     uint8_t vs_mode = ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF;
     uint8_t opt_stab_mode = ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF;
+    uint8_t jpeg_quality = 95;
 
     switch (template_type) {
     case CAMERA3_TEMPLATE_PREVIEW:
@@ -537,8 +757,22 @@ static const camera_metadata_t* camera3_construct_default_request_settings(const
         focus_mode = ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
         break;
 
+    case CAMERA3_TEMPLATE_VIDEO_SNAPSHOT:
+        control_intent = ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE;
+        focus_mode = ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
+        break;
+
+    case CAMERA3_TEMPLATE_ZERO_SHUTTER_LAG:
+        control_intent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
+        focus_mode = ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
+        break;
+
     default:
-        return NULL;
+        /* Never return NULL: the framework fails the whole request
+         * creation for unknown templates. */
+        control_intent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
+        focus_mode = ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
+        break;
     }
 
     settings.update(ANDROID_CONTROL_CAPTURE_INTENT, &control_intent, 1);
@@ -565,7 +799,8 @@ static const camera_metadata_t* camera3_construct_default_request_settings(const
     static const uint8_t effect_mode = ANDROID_CONTROL_EFFECT_MODE_OFF;
     settings.update(ANDROID_CONTROL_EFFECT_MODE, &effect_mode, 1);
 
-    static const uint8_t scene_mode = 0;
+    /* 0 == ANDROID_CONTROL_SCENE_MODE_DISABLED */
+    static const uint8_t scene_mode = ANDROID_CONTROL_SCENE_MODE_DISABLED;
     settings.update(ANDROID_CONTROL_SCENE_MODE, &scene_mode, 1);
 
     static const uint8_t ae_mode = ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH;
@@ -590,11 +825,12 @@ static const camera_metadata_t* camera3_construct_default_request_settings(const
     static const int32_t default_sensitivity = 0;
     settings.update(ANDROID_SENSOR_SENSITIVITY, &default_sensitivity, 1);
 
-    int32_t sensor_width = static_metadata[current_camera_id].find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE).data.i32[2];
-    int32_t sensor_height = static_metadata[current_camera_id].find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE).data.i32[3];
-
-    static const int32_t request_id = 0;
-    settings.update(ANDROID_REQUEST_ID, &request_id, 1);
+    const int cam = cam_index(cam_for_settings);
+    int32_t sensor_width = 0, sensor_height = 0;
+    if (static_parameters_initialized[cam]) {
+        sensor_width = static_metadata[cam].find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE).data.i32[2];
+        sensor_height = static_metadata[cam].find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE).data.i32[3];
+    }
 
     static const float lens_focus_distance = 0.0f;
     settings.update(ANDROID_LENS_FOCUS_DISTANCE, &lens_focus_distance, 1);
@@ -642,6 +878,21 @@ static int32_t clamp(int32_t value, int32_t min, int32_t max)
     return value;
 }
 
+/* Bounded wait for a HAL1 handshake flag; false on timeout.
+ * Acquire loads pair with the release stores in hal1_data_callback(). */
+static bool wait_for(std::atomic<int> *flag, int timeout_ms)
+{
+    int wait_ms = 0;
+
+    while (flag->load(std::memory_order_acquire) == 0) {
+        usleep(1000);
+        if (++wait_ms >= timeout_ms)
+            return false;
+    }
+
+    return true;
+}
+
 void get_crop_point(int src_width, int src_height, int crop_width, int crop_height, int* crop_x, int* crop_y)
 {
     if (crop_width > src_width ||
@@ -669,13 +920,45 @@ yuv420sp_buffer* yuv420sp_crop(const uint8_t* src_yuv420sp, int src_width, int s
     const uint8_t* src_y = src_yuv420sp;
     const uint8_t* src_uv = src_yuv420sp + src_y_size;
 
+    /* Clamp the crop window to the source dimensions so that a stream
+     * larger than the preview buffer in one dimension cannot make the
+     * row copies below read out of bounds. */
+    if (crop_width > src_width)
+        crop_width = src_width;
+    if (crop_height > src_height)
+        crop_height = src_height;
+    if (crop_x < 0)
+        crop_x = 0;
+    if (crop_y < 0)
+        crop_y = 0;
+    if (crop_x + crop_width > src_width)
+        crop_x = src_width - crop_width;
+    if (crop_y + crop_height > src_height)
+        crop_y = src_height - crop_height;
+
+    /* 420 chroma is subsampled 2x2: keep the origin and the size even so
+     * the chroma rows stay byte-aligned. */
+    crop_x &= ~1;
+    crop_y &= ~1;
+    if (crop_width > 1)
+        crop_width &= ~1;
+    if (crop_height > 1)
+        crop_height &= ~1;
+
     yuv420sp_buffer* dst_buffer = (yuv420sp_buffer*)malloc(sizeof(yuv420sp_buffer));
+    if (!dst_buffer)
+        return NULL;
+
     dst_buffer->width = crop_width;
     dst_buffer->height = crop_height;
 
     int dst_y_size = crop_width * crop_height;
     int dst_uv_size = (crop_width / 2) * (crop_height / 2) * 2;
     dst_buffer->data = (uint8_t*)malloc(dst_y_size + dst_uv_size);
+    if (!dst_buffer->data) {
+        free(dst_buffer);
+        return NULL;
+    }
     dst_buffer->size = dst_y_size + dst_uv_size;
 
     uint8_t* dst_y = dst_buffer->data;
@@ -715,7 +998,11 @@ int hal3_to_hal1_zoom(int crop_left, int crop_top, int crop_right, int crop_bott
     int crop_width = crop_right - crop_left;
     int crop_height = crop_bottom - crop_top;
 
-    if (crop_left == 0)
+    if (max_zoom_value <= 0)
+        return 0;
+    if (crop_width <= 0 || crop_height <= 0)
+        return 0;
+    if (crop_left == 0 && crop_top == 0)
         return 0;
 
     float zoom_factor = ((float)sensor_width + (float)sensor_height) / ((float)crop_width + (float)crop_height);
@@ -723,30 +1010,58 @@ int hal3_to_hal1_zoom(int crop_left, int crop_top, int crop_right, int crop_bott
 
     int zoom_value = (int)(zoom_factor / (max_ratio / max_zoom_value));
 
+    /* Clamp to the HAL1-advertised zoom range. */
+    if (zoom_value < 0)
+        zoom_value = 0;
+    if (zoom_value > max_zoom_value)
+        zoom_value = max_zoom_value;
+
     return zoom_value;
 }
-
-static CameraParameters previous_params;
 
 static int camera3_process_capture_request(const camera3_device_t* device, camera3_capture_request_t* request)
 {
     adapter_camera3_device_t *adapter = (adapter_camera3_device_t *)device;
-    camera_device_t* hal1_device = adapter->hal1_device;
 
-    int32_t sensor_width = static_metadata[current_camera_id].find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE).data.i32[2];
-    int32_t sensor_height = static_metadata[current_camera_id].find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE).data.i32[3];
+    /* Validate before dereferencing anything. */
+    if (!request || request->num_output_buffers == 0 || !request->output_buffers ||
+        !device || !adapter || !adapter->hal1_device) {
+        ALOGE("Invalid capture request");
+        return -EINVAL;
+    }
+
+    if (adapter->flushed) {
+        ALOGE("Camera flushed; reconfigure before submitting requests");
+        return -ENODEV;
+    }
+
+    camera_device_t* hal1_device = adapter->hal1_device;
+    int cam_id = (adapter->camera_id >= 0) ? adapter->camera_id : current_camera_id;
+    const int cam = cam_index(cam_id);
+    CameraParameters &current_params = ::current_params[cam];
+    CameraParameters &previous_params = ::previous_params[cam];
+
+    int32_t sensor_width = 0, sensor_height = 0;
+    if (static_parameters_initialized[cam]) {
+        sensor_width = static_metadata[cam].find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE).data.i32[2];
+        sensor_height = static_metadata[cam].find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE).data.i32[3];
+    }
+    /* The AF/AE region math below divides by the sensor dimensions;
+     * fall back to sane values if static metadata is unavailable. */
+    if (sensor_width <= 0 || sensor_height <= 0) {
+        sensor_width = 1920;
+        sensor_height = 1080;
+    }
     CameraMetadata cm;
-    cm = request->settings;
-    uint8_t capture_intent;
+    if (request->settings)
+        cm = request->settings;
+    else
+        cm = CameraMetadata(); // repeating request: use previous params, no new controls
+    uint8_t capture_intent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
     uint8_t ae_mode = ANDROID_CONTROL_AE_MODE_ON;
     bool use_scene = false;
     bool manual_focus = false;
     status_t e;
-
-    if (!request || request->num_output_buffers == 0 || !request->output_buffers) {
-        ALOGE("Invalid capture request");
-        return -EINVAL;
-    }
 
     if (cm.exists(ANDROID_CONTROL_MODE)) {
         switch (cm.find(ANDROID_CONTROL_MODE).data.u8[0]) {
@@ -772,7 +1087,7 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
 
     if (cm.exists(ANDROID_CONTROL_SCENE_MODE) && use_scene) {
         uint8_t scene_mode = cm.find(ANDROID_CONTROL_SCENE_MODE).data.u8[0];
-        char scene_mode_str[32];
+        char scene_mode_str[32] = "auto";
 
         switch (scene_mode) {
         case ANDROID_CONTROL_SCENE_MODE_LANDSCAPE:
@@ -879,15 +1194,15 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
 
     if (cm.exists(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION) && !use_scene) {
         int32_t exposure_compensation = cm.find(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION).data.i32[0];
-        char exposure_compensation_str[4];
+        char exposure_compensation_str[16];
 
-        sprintf(exposure_compensation_str, "%d", exposure_compensation);
+        snprintf(exposure_compensation_str, sizeof(exposure_compensation_str), "%d", exposure_compensation);
         current_params.set("exposure-compensation", exposure_compensation_str);
     }
 
     if (cm.exists(ANDROID_CONTROL_AWB_MODE) && !use_scene) {
         uint8_t awb_mode = cm.find(ANDROID_CONTROL_AWB_MODE).data.u8[0];
-        char awb_mode_str[32];
+        char awb_mode_str[32] = "auto";
 
         switch (awb_mode) {
         case ANDROID_CONTROL_AWB_MODE_AUTO:
@@ -923,7 +1238,7 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
 
     if (cm.exists(ANDROID_CONTROL_AF_MODE) && !use_scene) {
         uint8_t af_mode = cm.find(ANDROID_CONTROL_AF_MODE).data.u8[0];
-        char af_mode_str[32];
+        char af_mode_str[32] = "auto";
 
         switch (af_mode) {
         case ANDROID_CONTROL_AF_MODE_AUTO:
@@ -951,7 +1266,7 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
 
     if (cm.exists(ANDROID_CONTROL_EFFECT_MODE)) {
         uint8_t effect_mode = cm.find(ANDROID_CONTROL_EFFECT_MODE).data.u8[0];
-        char effect_mode_str[32];
+        char effect_mode_str[32] = "none";
 
         switch (effect_mode) {
         case ANDROID_CONTROL_EFFECT_MODE_OFF:
@@ -987,7 +1302,7 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
 
     if (cm.exists(ANDROID_CONTROL_AE_ANTIBANDING_MODE)) {
         uint8_t antibanding_mode = cm.find(ANDROID_CONTROL_AE_ANTIBANDING_MODE).data.u8[0];
-        char antibanding_mode_str[8];
+        char antibanding_mode_str[8] = "auto";
 
         switch (antibanding_mode) {
         case ANDROID_CONTROL_AE_ANTIBANDING_MODE_OFF:
@@ -1015,8 +1330,11 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
         if (properties.use_manual_exposure == true &&
             cm.exists(ANDROID_SENSOR_EXPOSURE_TIME)) {
             int64_t exposure_time = cm.find(ANDROID_SENSOR_EXPOSURE_TIME).data.i64[0];
-            int64_t exposure_time_min = static_metadata[current_camera_id].find(ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE).data.i64[0];
-            int64_t exposure_time_max = static_metadata[current_camera_id].find(ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE).data.i64[1];
+            int64_t exposure_time_min = 0, exposure_time_max = 0;
+            if (static_parameters_initialized[cam]) {
+                exposure_time_min = static_metadata[cam].find(ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE).data.i64[0];
+                exposure_time_max = static_metadata[cam].find(ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE).data.i64[1];
+            }
 
             if (exposure_time > exposure_time_max)
                 exposure_time = exposure_time_max;
@@ -1027,49 +1345,51 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
             snprintf(exposure_time_str, sizeof(exposure_time_str), "%.6f", result);
         }
 
+        int32_t min_iso = 100, max_iso = 1600;
+        if (static_parameters_initialized[cam]) {
+            min_iso = static_metadata[cam].find(ANDROID_SENSOR_INFO_SENSITIVITY_RANGE).data.i32[0];
+            max_iso = static_metadata[cam].find(ANDROID_SENSOR_INFO_SENSITIVITY_RANGE).data.i32[1];
+        }
         int32_t iso = cm.find(ANDROID_SENSOR_SENSITIVITY).data.i32[0];
-        int32_t min_iso = static_metadata[current_camera_id].find(ANDROID_SENSOR_INFO_SENSITIVITY_RANGE).data.i32[0];
-        int32_t max_iso = static_metadata[current_camera_id].find(ANDROID_SENSOR_INFO_SENSITIVITY_RANGE).data.i32[1];
-        char iso_str[8];
+        const char* iso_str = "ISO100";
 
         if (iso > max_iso)
             iso = max_iso;
         if (iso < min_iso)
             iso = min_iso;
 
-        if (iso > 0)
-            strcpy(iso_str, "ISO100");
-        if (iso > 100)
-            strcpy(iso_str, "ISO200");
-        if (iso > 200)
-            strcpy(iso_str, "ISO400");
-        if (iso > 400)
-            strcpy(iso_str, "ISO800");
-        if (iso > 800)
-            strcpy(iso_str, "ISO1600");
         if (iso > 1600)
-            strcpy(iso_str, "ISO3200");
+            iso_str = "ISO3200";
+        else if (iso > 800)
+            iso_str = "ISO1600";
+        else if (iso > 400)
+            iso_str = "ISO800";
+        else if (iso > 200)
+            iso_str = "ISO400";
+        else if (iso > 100)
+            iso_str = "ISO200";
 
+        /* Compose the manual-exposure parameter block and push it in a
+         * single set_parameters() call; intermediate states (ISO without
+         * exposure-time, zsl toggled alone) are rejected or misapplied
+         * by the Samsung HAL. */
         current_params.set("iso", iso_str);
-        HAL1_CALL(hal1_device, set_parameters, current_params.flatten());
-
         if (properties.use_manual_exposure == true &&
             cm.exists(ANDROID_SENSOR_EXPOSURE_TIME)) {
             current_params.set("zsl", "off");
-            HAL1_CALL(hal1_device, set_parameters, current_params.flatten());
-
             current_params.set("exposure-time", exposure_time_str);
-            HAL1_CALL(hal1_device, set_parameters, current_params.flatten());
         } else {
-            HAL1_CALL(hal1_device, set_parameters, current_params.flatten());
             current_params.set("zsl", "on");
         }
+        HAL1_CALL(hal1_device, set_parameters, current_params.flatten());
     }
 
     if (cm.exists(ANDROID_SCALER_CROP_REGION)) {
         int32_t* crop_region = cm.find(ANDROID_SCALER_CROP_REGION).data.i32;
+        const char *max_zoom_str = current_params.get("max-zoom");
+        int max_zoom = (max_zoom_str && atoi(max_zoom_str) > 0) ? atoi(max_zoom_str) : 1;
         int zoom_value_hal3 = hal3_to_hal1_zoom(crop_region[0], crop_region[1], crop_region[2], crop_region[3],
-            sensor_width, sensor_height, atoi(current_params.get("max-zoom")));
+            sensor_width, sensor_height, max_zoom);
 
         current_params.set("zoom", zoom_value_hal3);
     }
@@ -1098,7 +1418,7 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
             bottom = clamp((bottom * 2000 / sensor_height) - 1000, -999, 999);
             weight = clamp(weight, 1, 1000);
 
-            sprintf(focus_areas_str, "(%d, %d, %d, %d, %d)", left, top, right, bottom, weight);
+            snprintf(focus_areas_str, sizeof(focus_areas_str), "(%d, %d, %d, %d, %d)", left, top, right, bottom, weight);
             current_params.set("focus-areas", focus_areas_str);
             trigger_af = true;
         }
@@ -1124,7 +1444,7 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
             bottom = clamp((bottom * 2000 / sensor_height) - 1000, -999, 999);
             weight = clamp(weight, 1, 1000);
 
-            sprintf(ae_areas_str, "(%d, %d, %d, %d, %d)", left, top, right, bottom, weight);
+            snprintf(ae_areas_str, sizeof(ae_areas_str), "(%d, %d, %d, %d, %d)", left, top, right, bottom, weight);
             current_params.set("metering-areas", ae_areas_str);
         }
     }
@@ -1164,9 +1484,9 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
 
     if (cm.exists(ANDROID_JPEG_THUMBNAIL_SIZE)) {
         int32_t* jpeg_thumbnail_size = cm.find(ANDROID_JPEG_THUMBNAIL_SIZE).data.i32;
-        char jpeg_thumbnail_size_str[2][5];
-        sprintf(jpeg_thumbnail_size_str[0], "%u", jpeg_thumbnail_size[0]);
-        sprintf(jpeg_thumbnail_size_str[1], "%u", jpeg_thumbnail_size[1]);
+        char jpeg_thumbnail_size_str[2][16];
+        snprintf(jpeg_thumbnail_size_str[0], sizeof(jpeg_thumbnail_size_str[0]), "%d", jpeg_thumbnail_size[0]);
+        snprintf(jpeg_thumbnail_size_str[1], sizeof(jpeg_thumbnail_size_str[1]), "%d", jpeg_thumbnail_size[1]);
         current_params.set("jpeg-thumbnail-width", jpeg_thumbnail_size_str[0]);
         current_params.set("jpeg-thumbnail-height", jpeg_thumbnail_size_str[1]);
     }
@@ -1174,24 +1494,24 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
     if (cm.exists(ANDROID_JPEG_THUMBNAIL_QUALITY)) {
         int32_t jpeg_thumbnail_quality = cm.find(ANDROID_JPEG_THUMBNAIL_QUALITY).data.u8[0];
         char jpeg_thumbnail_quality_str[4];
-        sprintf(jpeg_thumbnail_quality_str, "%u", jpeg_thumbnail_quality);
+        snprintf(jpeg_thumbnail_quality_str, sizeof(jpeg_thumbnail_quality_str), "%d", jpeg_thumbnail_quality);
         current_params.set("jpeg-thumbnail-quality", jpeg_thumbnail_quality_str);
     }
 
     if (cm.exists(ANDROID_JPEG_QUALITY)) {
         int32_t jpeg_quality = cm.find(ANDROID_JPEG_QUALITY).data.u8[0];
         char jpeg_quality_str[4];
-        sprintf(jpeg_quality_str, "%u", jpeg_quality);
+        snprintf(jpeg_quality_str, sizeof(jpeg_quality_str), "%d", jpeg_quality);
         current_params.set("jpeg-quality", jpeg_quality_str);
     }
 
     if (cm.exists(ANDROID_LENS_FOCUS_DISTANCE) &&
         manual_focus == true) {
         float focus_distance = cm.find(ANDROID_LENS_FOCUS_DISTANCE).data.f[0];
-        char focus_distance_str[5];
+        char focus_distance_str[16];
 
         current_params.set("focus-mode", "manual");
-        sprintf(focus_distance_str, "%.1f", focus_distance);
+        snprintf(focus_distance_str, sizeof(focus_distance_str), "%.1f", focus_distance);
         current_params.set("manual-focus-pos-type", "3");
         current_params.set("manual-focus-position", focus_distance);
 
@@ -1201,22 +1521,42 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
     if (trigger_af)
         HAL1_CALL(hal1_device, cancel_auto_focus);
 
-    if(strcmp(current_params.flatten(), previous_params.flatten()) != 0)
-        HAL1_CALL(hal1_device, set_parameters, current_params.flatten());
-
+    {
+        /* Flatten once; reuse for compare, set and the prev-params copy. */
+        String8 flat = current_params.flatten();
+        String8 prev_flat = previous_params.flatten();
+        if (strcmp(flat.string(), prev_flat.string()) != 0)
+            HAL1_CALL(hal1_device, set_parameters, flat);
+    }
     previous_params = current_params;
 
     if (trigger_af)
         HAL1_CALL(hal1_device, auto_focus);
 
-    cm.update(ANDROID_CONTROL_AF_STATE, &hal3on1_dev->focus_state, 1);
+    {
+        uint8_t af_state = adapter->focus_state.load(std::memory_order_acquire);
+        cm.update(ANDROID_CONTROL_AF_STATE, &af_state, 1);
+    }
+
+    /* Only trigger a HAL1 still capture when the request actually has a
+     * BLOB output.  With YUV-only still-capture requests the JPEG would
+     * never be consumed and the HAL1 callback thread would block forever
+     * waiting for the framework to pick it up. */
+    bool has_blob_output = false;
+    for (uint32_t i = 0; i < request->num_output_buffers; ++i)
+        if (request->output_buffers[i].stream->format == HAL_PIXEL_FORMAT_BLOB)
+            has_blob_output = true;
+
+    bool still_capture_triggered = false;
 
     if (cm.exists(ANDROID_CONTROL_CAPTURE_INTENT)) {
         capture_intent = cm.find(ANDROID_CONTROL_CAPTURE_INTENT).data.u8[0];
 
-        if (capture_intent == CAMERA3_TEMPLATE_STILL_CAPTURE) {
+        if (capture_intent == ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE &&
+                has_blob_output) {
             HAL1_CALL(hal1_device, enable_msg_type, CAMERA_MSG_COMPRESSED_IMAGE);
             HAL1_CALL(hal1_device, take_picture);
+            still_capture_triggered = true;
         }
     }
 
@@ -1225,6 +1565,10 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
         request->input_buffer->release_fence = -1;
 
     Vector<camera3_stream_buffer> buffers;
+    buffers.setCapacity(request->num_output_buffers);
+    bool request_failed = false;
+    uint32_t buffers_locked = 0;
+
     for (uint32_t i = 0; i < request->num_output_buffers; ++i) {
         const camera3_stream_buffer_t& output_buffer = request->output_buffers[i];
         const Rect rect((int)output_buffer.stream->width, (int)output_buffer.stream->height);
@@ -1238,13 +1582,22 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
 
         uint8_t *buf = NULL;
 
-        GraphicBufferMapper::get().lock(*output_buffer.buffer, GRALLOC_USAGE_SW_WRITE_OFTEN, rect, (void **)&buf);
-
-        buffers.setCapacity(request->num_output_buffers);
+        status_t lock_res = GraphicBufferMapper::get().lock(*output_buffer.buffer,
+                GRALLOC_USAGE_SW_WRITE_OFTEN, rect, (void **)&buf);
+        if (lock_res != NO_ERROR || !buf) {
+            ALOGE("failed to lock output buffer %p (frame %u): %d",
+                  output_buffer.buffer, request->frame_number, lock_res);
+            request_failed = true;
+            break;
+        }
+        buffers_locked++;
 
         if (output_buffer.stream->format == HAL_PIXEL_FORMAT_BLOB) {
-            while (adapter->jpeg_size == 0) {
-                usleep(100);
+            if (!wait_for(&adapter->jpeg_size, JPEG_CAPTURE_TIMEOUT_MS)) {
+                ALOGE("frame %u: timed out waiting for JPEG from HAL1",
+                      request->frame_number);
+                request_failed = true;
+                break;
             }
             /*
              * For a BLOB stream, the framework sizes the gralloc buffer to
@@ -1254,45 +1607,109 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
              * size, so use the gralloc handle to get the real buffer width.
              */
             int jpeg_buffer_size = get_gralloc_buffer_width(*output_buffer.buffer);
+            int jpeg_size = adapter->jpeg_size.load(std::memory_order_acquire);
+
             if (jpeg_buffer_size <= 0) {
                 ALOGE("HAL3on1: cannot determine BLOB buffer size (gralloc magic mismatch)");
-                jpeg_buffer_size = 0;
+                adapter->jpeg_size = 0;
+                request_failed = true;
+                break;
             }
 
-            if (jpeg_buffer_size > 0 &&
-                    adapter->jpeg_size + (int)sizeof(camera3_jpeg_blob_t) <= jpeg_buffer_size) {
-                memcpy(buf, adapter->jpeg, adapter->jpeg_size);
+            if (jpeg_size > 0 &&
+                    jpeg_size + (int)sizeof(camera3_jpeg_blob_t) <= jpeg_buffer_size) {
+                {
+                    Mutex::Autolock lock(hal1_buffer_lock);
+                    memcpy(buf, adapter->jpeg, jpeg_size);
+                }
 
                 camera3_jpeg_blob_t jpegBlob;
                 jpegBlob.jpeg_blob_id = CAMERA3_JPEG_BLOB_ID;
-                jpegBlob.jpeg_size = (uint32_t)adapter->jpeg_size;
+                jpegBlob.jpeg_size = (uint32_t)jpeg_size;
 
                 memcpy((uint8_t *)buf + jpeg_buffer_size - sizeof(camera3_jpeg_blob_t),
                        &jpegBlob, sizeof(camera3_jpeg_blob_t));
             } else {
+                /* Never submit a BLOB with indeterminate contents as OK:
+                 * the framework would hand a corrupt JPEG to the app. */
                 ALOGE("HAL3on1: JPEG (%d bytes) does not fit in %d byte BLOB buffer",
-                      adapter->jpeg_size, jpeg_buffer_size);
+                      jpeg_size, jpeg_buffer_size);
+                adapter->jpeg_size = 0;
+                request_failed = true;
+                break;
             }
 
             adapter->jpeg_size = 0;
 
             HAL1_CALL(hal1_device, disable_msg_type, CAMERA_MSG_COMPRESSED_IMAGE);
+
+            /* HAL1 stops preview when take_picture() is called.  Restart
+             * it, otherwise no further CAMERA_MSG_PREVIEW_FRAME callbacks
+             * are delivered and every later request would time out
+             * waiting for a frame. */
+            adapter->preview_frame_ready = 0;
+            int restart_rc = HAL1_CALL(hal1_device, start_preview);
+            if (restart_rc != NO_ERROR)
+                ALOGE("failed to restart HAL1 preview after still capture: %d",
+                      restart_rc);
         } else {
             // Make sure a preview frame has actually been delivered by HAL1.
-            while (adapter->preview_frame_ready == 0) {
-                usleep(100);
+            if (!wait_for(&adapter->preview_frame_ready, PREVIEW_FRAME_TIMEOUT_MS)) {
+                ALOGE("frame %u: timed out waiting for HAL1 preview frame",
+                      request->frame_number);
+                request_failed = true;
+                break;
             }
+            /* Clear before consuming so the next wait_for() blocks until
+             * HAL1 delivers the *next* frame (prevents stale-frame reuse). */
+            adapter->preview_frame_ready = 0;
 
-            // Crop yuv buffer for streams smaller than preview
+            // Crop yuv buffer for streams smaller than preview.
+            // Serialize against the HAL1 callback overwriting adapter->buffer.
+            Mutex::Autolock buffer_lock(hal1_buffer_lock);
             int crop_x, crop_y;
             yuv420sp_buffer *crop_buf = NULL;
             unsigned char* nv12_buf;
 
-            if (output_buffer.stream->format == 0x102) {
-                nv12_buf = (unsigned char*)malloc(output_buffer.stream->width * output_buffer.stream->height * 3 / 2);
-                nv21_to_nv12(adapter->buffer, nv12_buf, output_buffer.stream->width, output_buffer.stream->height);
-                memcpy(buf, nv12_buf, adapter->buffer_size);
-                free(nv12_buf);
+            if (output_buffer.stream->format == HAL_PIXEL_FORMAT_EXYNOS_NV12) {
+                /* NV12 for the video encoder: crop the NV21 preview
+                 * buffer to the stream size first, then swap the chroma
+                 * order.  Never convert or copy more than the preview
+                 * buffer holds or the stream buffer can take. */
+                int dst_w = output_buffer.stream->width;
+                int dst_h = output_buffer.stream->height;
+
+                if (dst_w > adapter->stream_width)
+                    dst_w = adapter->stream_width;
+                if (dst_h > adapter->stream_height)
+                    dst_h = adapter->stream_height;
+
+                get_crop_point(adapter->stream_width, adapter->stream_height,
+                               dst_w, dst_h, &crop_x, &crop_y);
+
+                crop_buf = yuv420sp_crop(adapter->buffer, adapter->stream_width, adapter->stream_height,
+                    crop_x, crop_y, dst_w, dst_h);
+
+                if (crop_buf) {
+                    nv12_buf = (unsigned char*)malloc(crop_buf->size);
+                    if (nv12_buf) {
+                        nv21_to_nv12(crop_buf->data, nv12_buf, dst_w, dst_h);
+                        memcpy(buf, nv12_buf, crop_buf->size);
+                        free(nv12_buf);
+                    } else {
+                        ALOGE("Failed to allocate NV12 conversion buffer\n");
+                        free(crop_buf->data);
+                        free(crop_buf);
+                        request_failed = true;
+                        break;
+                    }
+                    free(crop_buf->data);
+                    free(crop_buf);
+                } else {
+                    ALOGE("Failed to crop frame for video stream\n");
+                    request_failed = true;
+                    break;
+                }
             } else if (output_buffer.stream->width < adapter->stream_width ||
                        output_buffer.stream->height < adapter->stream_height) {
                 get_crop_point(adapter->stream_width, adapter->stream_height,
@@ -1301,13 +1718,54 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
                 crop_buf = yuv420sp_crop(adapter->buffer, adapter->stream_width, adapter->stream_height,
                     crop_x, crop_y, output_buffer.stream->width, output_buffer.stream->height);
 
-                memcpy(buf, crop_buf->data, crop_buf->size);
+                if (crop_buf) {
+                    memcpy(buf, crop_buf->data, crop_buf->size);
+                    free(crop_buf->data);
+                    free(crop_buf);
+                } else {
+                    ALOGE("Failed to crop frame for stream %p\n", output_buffer.stream);
+                    request_failed = true;
+                    break;
+                }
+            } else {
+                /* Full-size copy; clamp to the destination capacity. */
+                size_t dst_capacity = (size_t)output_buffer.stream->width *
+                        (size_t)output_buffer.stream->height * 3 / 2;
+                size_t copy_len = (size_t)adapter->buffer_size;
 
-                free(crop_buf->data);
-                free(crop_buf);
-            } else
-                memcpy(buf, adapter->buffer, adapter->buffer_size);
+                if (copy_len > dst_capacity)
+                    copy_len = dst_capacity;
+
+                memcpy(buf, adapter->buffer, copy_len);
+            }
         }
+    }
+
+    if (request_failed) {
+        adapter->jpeg_size = 0;
+        /* If take_picture() was issued, HAL1 stopped the preview; restart
+         * it or every subsequent request would time out. */
+        if (still_capture_triggered) {
+            adapter->preview_frame_ready = 0;
+            int restart_rc = HAL1_CALL(hal1_device, start_preview);
+            if (restart_rc != NO_ERROR)
+                ALOGE("failed to restart HAL1 preview after failed still capture: %d",
+                      restart_rc);
+        }
+
+        /* Unlock the buffers we locked; the framework reclaims them
+         * after CAMERA3_MSG_ERROR / ERROR_REQUEST. */
+        for (uint32_t i = 0; i < buffers_locked; ++i)
+            GraphicBufferMapper::get().unlock(*request->output_buffers[i].buffer);
+
+        camera3_notify_msg_t errorMsg;
+        memset(&errorMsg, 0, sizeof(errorMsg));
+        errorMsg.type = CAMERA3_MSG_ERROR;
+        errorMsg.message.error.frame_number = request->frame_number;
+        errorMsg.message.error.error_code = CAMERA3_MSG_ERROR_REQUEST;
+        adapter->callback_ops->notify(adapter->callback_ops, &errorMsg);
+
+        return NO_ERROR;
     }
 
     /*  Unlocking all buffers in separate loop allows to copy data from
@@ -1344,21 +1802,52 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
     capture_result.input_buffer = NULL;
     capture_result.partial_result = 1;
 
-    // TODO: Ratelimit capturing by max Fps supported by camera
-    usleep(1000000/30);
-
     adapter->callback_ops->process_capture_result(adapter->callback_ops, &capture_result);
     cm.unlock(result);
 
     return NO_ERROR;
 }
 
-static void camera3_dump(const struct camera3_device *dev, int fd) { }
+static void camera3_dump(const struct camera3_device *dev, int fd)
+{
+    adapter_camera3_device_t *adapter = (adapter_camera3_device_t *)dev;
+    char buf[256];
+
+    if (!adapter)
+        return;
+
+    int cam = (adapter->camera_id >= 0) ? adapter->camera_id : current_camera_id;
+    // Snapshot dimensions under lock for consistent dump
+    int w, h;
+    {
+        Mutex::Autolock l(hal1_buffer_lock);
+        w = adapter->stream_width;
+        h = adapter->stream_height;
+    }
+    int len = snprintf(buf, sizeof(buf),
+            "gts2 camera hal3on1 adapter: cam=%d stream=%dx%d buffer_capacity=%d jpeg_capacity=%d flushed=%d\n",
+            cam_index(cam), w, h,
+            adapter->buffer_capacity, adapter->jpeg_capacity, adapter->flushed.load());
+    if (len > 0) {
+        if ((size_t)len >= sizeof(buf))
+            len = sizeof(buf) - 1;
+        ssize_t ret = write(fd, buf, (size_t)len);
+        (void)ret;
+    }
+}
 
 static int camera3_flush(const struct camera3_device *dev)
 {
-    HAL1_CALL(hal3on1_dev->hal1_device, cancel_picture);
-    HAL1_CALL(hal3on1_dev->hal1_device, stop_preview);
+    adapter_camera3_device_t *adapter = (adapter_camera3_device_t *)dev;
+
+    if (!adapter || !adapter->hal1_device)
+        return -ENODEV;
+
+    HAL1_CALL(adapter->hal1_device, cancel_picture);
+    HAL1_CALL(adapter->hal1_device, stop_preview);
+
+    /* Tell the request path to fail fast until the next configure_streams(). */
+    adapter->flushed = true;
 
     return NO_ERROR;
 }
@@ -1378,31 +1867,24 @@ static int camera_device_open(const hw_module_t *module, const char *id, hw_devi
 {
     int camera_id = atoi(id);
 
+    if (camera_id < 0 || camera_id >= NELEM(camera_adapters)) {
+        ALOGE("invalid camera id %d", camera_id);
+        return -EINVAL;
+    }
+
     if (get_legacy_module())
         return -EINVAL;
 
-    // We need to turn off sysfs torch before open HAL1 device.
-    if (properties.use_sysfs_torch) {
-        int fd_brightness(-1);
-        char buffer[16];
-
-        fd_brightness = open(SYSFS_FLASH_PATH_BRIGHTNESS, O_RDWR);
-        if (fd_brightness < 0)
-            ALOGW("%s: failed to open '%s'\n", __FUNCTION__, SYSFS_FLASH_PATH_BRIGHTNESS);
-        else {
-            int bytes = snprintf(buffer, sizeof(buffer), "0");
-            int ret = write(fd_brightness, buffer, (size_t)bytes);
-            if (ret <= 0)
-                ALOGW("%s: failed to write to '%s'\n", __FUNCTION__, SYSFS_FLASH_PATH_BRIGHTNESS);
-            close(fd_brightness);
-        }
-    } else if (torch_in_use) {
-        torch_params.set("flash-mode", "off");
-
-        HAL1_CALL(torch_hal1_device, set_parameters, torch_params.flatten());
-
-        torch_hal1_device->common.close((hw_device_t*)torch_hal1_device);
+    // gts2 tablets (gts28ltexx/wifi, gts210 variants) have no torch LED.
+    // Skip sysfs/HAL1 torch handling entirely; keep stub for framework
+    // compatibility but do not touch hardware.
+    // (If a future variant has flash, re-enable via use_sysfs_torch.)
+    if (torch_in_use) {
         torch_in_use = false;
+        if (torch_hal1_device) {
+            torch_hal1_device->common.close((hw_device_t*)torch_hal1_device);
+            torch_hal1_device = nullptr;
+        }
     }
 
     camera_device_t *hal1_device;
@@ -1419,17 +1901,31 @@ static int camera_device_open(const hw_module_t *module, const char *id, hw_devi
         return -ENOMEM;
     }
 
-    memset(adapter, 0, sizeof(*adapter));
+    /* NOTE: no memset() here - the struct contains std::atomics, which
+     * are not safely zero-initializable via memset. */
     adapter->base.common.tag = HARDWARE_DEVICE_TAG;
     adapter->base.common.version = device_api_version;
     adapter->base.common.module = (hw_module_t *)module;
     adapter->base.common.close = camera3_close;
     adapter->base.ops = &camera3_ops;
     adapter->hal1_device = hal1_device;
-    current_camera_id = camera_id;
+    adapter->callback_ops = NULL;
+    adapter->camera_id = camera_id;
+    adapter->focus_state = 0;
+    adapter->buffer_size = 0;
+    adapter->jpeg_size = 0;
+    adapter->buffer = NULL;
+    adapter->jpeg = NULL;
+    adapter->preview_frame_ready = 0;
+    adapter->stream_width = 0;
+    adapter->stream_height = 0;
+    adapter->buffer_capacity = 0;
+    adapter->jpeg_capacity = 0;
+    adapter->flushed = false;
+    current_camera_id = camera_id; // legacy global, keep for dump fallback
+    camera_adapters[camera_id] = adapter;
     *device = &adapter->base.common;
 
-    hal3on1_dev = adapter;
     return NO_ERROR;
 }
 
@@ -1483,7 +1979,7 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
     const char* antibanding_mode_values = params.get("antibanding-values");
     char ab_modes[128];
     if (antibanding_mode_values)
-        strcpy(ab_modes, antibanding_mode_values);
+        strlcpy(ab_modes, antibanding_mode_values, sizeof(ab_modes));
     else
         strcpy(ab_modes, "auto");
     token = strtok(ab_modes, ",");
@@ -1516,7 +2012,10 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
 
     const char* focus_mode_values = params.get("focus-mode-values");
     char fm_modes[128];
-    strcpy(fm_modes, focus_mode_values);
+    if (focus_mode_values)
+        strlcpy(fm_modes, focus_mode_values, sizeof(fm_modes));
+    else
+        strcpy(fm_modes, "auto");
     token = strtok(fm_modes, ",");
 
     int fm_counter = 0;
@@ -1566,7 +2065,10 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
 
     const char* wb_values = params.get("whitebalance-values");
     char wb_modes[128];
-    strcpy(wb_modes, wb_values);
+    if (wb_values)
+        strlcpy(wb_modes, wb_values, sizeof(wb_modes));
+    else
+        strcpy(wb_modes, "auto");
     token = strtok(wb_modes, ",");
 
     int wb_counter = 0;
@@ -1604,7 +2106,7 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
     const char* scene_values = params.get("scene-mode-values");
     char scene_modes[256];
     if (scene_values)
-        strcpy(scene_modes, scene_values);
+        strlcpy(scene_modes, scene_values, sizeof(scene_modes));
     else
         strcpy(scene_modes, "auto");
 
@@ -1667,14 +2169,14 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
     const char* effect_values = params.get("effect-values");
     char effect_modes[256];
     if (effect_values)
-        strcpy(effect_modes, effect_values);
+        strlcpy(effect_modes, effect_values, sizeof(effect_modes));
     else
         strcpy(effect_modes, "none");
 
     token = strtok(effect_modes, ",");
 
     int effect_counter = 0;
-    uint8_t available_effect_modes[9];
+    uint8_t available_effect_modes[9] = {};
 
     while (token != NULL) {
         if (!strcmp(token, "none"))
@@ -1749,7 +2251,7 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
     size_t max_jpeg_size_sz = 0;
 
     int n = 0;
-    for (size_t i = 0; i < picture_sizes.size(); i++) {
+    for (size_t i = 0; i < picture_sizes.size() && n < MAX_SIZES_CNT * 2; i++) {
         available_resolutions[n] = picture_sizes[i].width;
         available_resolutions[n += 1] = picture_sizes[i].height;
 
@@ -1985,29 +2487,30 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
                      &focal_length,
                      1);
 
-    int numerator;
-    int stub;
-
-    sscanf(params.get("exposure-compensation-step"), "%d.%d", &stub, &numerator) ;
-    camera_metadata_rational exposure_compensation_step = {
-        numerator,
-        1000000
-    };
+    camera_metadata_rational exposure_compensation_step = {1, 3};
+    const char* comp_step_str = params.get("exposure-compensation-step");
+    if (comp_step_str) {
+        double comp_step = atof(comp_step_str);
+        if (comp_step > 0.0)
+            exposure_compensation_step = {
+                (int32_t)(comp_step * 1000 + 0.5), 1000
+            };
+    }
 
     metadata->update(ANDROID_CONTROL_AE_COMPENSATION_STEP,
                      &exposure_compensation_step, 1);
 
     const char* ae_lock_str = params.get("auto-exposure-lock-supported");
-    uint8_t ae_lock_av = 0;
+    uint8_t ae_lock_av = ANDROID_CONTROL_AE_LOCK_AVAILABLE_FALSE;
     if (ae_lock_str && !strcmp(ae_lock_str, "true"))
-        ae_lock_av = 1;
+        ae_lock_av = ANDROID_CONTROL_AE_LOCK_AVAILABLE_TRUE;
 
     metadata->update(ANDROID_CONTROL_AE_LOCK_AVAILABLE, &ae_lock_av, 1);
 
     const char* awb_lock_str = params.get("auto-whitebalance-lock-supported");
-    uint8_t awb_lock_av = 0;
+    uint8_t awb_lock_av = ANDROID_CONTROL_AWB_LOCK_AVAILABLE_FALSE;
     if (awb_lock_str && !strcmp(awb_lock_str, "true"))
-        awb_lock_av = 1;
+        awb_lock_av = ANDROID_CONTROL_AWB_LOCK_AVAILABLE_TRUE;
 
     metadata->update(ANDROID_CONTROL_AWB_LOCK_AVAILABLE, &awb_lock_av, 1);
 
@@ -2189,12 +2692,24 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
 
 static int get_camera_info(int camera_id, struct camera_info *info)
 {
+    if (camera_id < 0 || camera_id >= NELEM(static_metadata))
+        return -EINVAL;
+
     if (get_legacy_module())
         return -EINVAL;
 
     int ret = hal1_module->get_camera_info(camera_id, info);
     if (ret != 0)
         return ret;
+
+    info->device_version = device_api_version;
+
+    /* Serve repeat queries from the cache; rebuilding would leak the
+     * previously released static metadata on every call. */
+    if (static_parameters_initialized[camera_id]) {
+        info->static_camera_characteristics = static_metadata[camera_id];
+        return NO_ERROR;
+    }
 
     camera_device_t *hal1_device;
     ret = hal1_module->common.methods->open(&hal1_module->common, !camera_id ? "0" : "1",
@@ -2203,8 +2718,6 @@ static int get_camera_info(int camera_id, struct camera_info *info)
         ALOGE("Failed to open HAL1 device");
         return ret;
     }
-
-    info->device_version = device_api_version;
 
     CameraMetadata static_info;
 
@@ -2235,11 +2748,11 @@ static int get_camera_info(int camera_id, struct camera_info *info)
 
     info->static_camera_characteristics = static_info.release();
 
-    if (!static_parameters_initialized[camera_id]) {
-        static_metadata[camera_id] = info->static_camera_characteristics;
-        default_parameters[camera_id].unflatten(String8(params));
-        static_parameters_initialized[camera_id] = true;
-    }
+    static_metadata[camera_id] = info->static_camera_characteristics;
+    default_parameters[camera_id].unflatten(String8(params));
+    static_parameters_initialized[camera_id] = true;
+
+    free(params);
 
     return NO_ERROR;
 }
@@ -2251,84 +2764,29 @@ static int set_callbacks(const camera_module_callbacks_t *callbacks)
     return NO_ERROR;
 }
 
-static int sysfs_torch_mode(const char* camera_id, bool enabled)
+static int sysfs_torch_mode(const char* /*camera_id*/, bool /*enabled*/)
 {
-    int fd_brightness(-1);
-    char buffer[16];
-    int ret;
-
-    fd_brightness = open(SYSFS_FLASH_PATH_BRIGHTNESS, O_RDWR);
-    if (fd_brightness < 0) {
-        ALOGE("%s: failed to open '%s'\n", __FUNCTION__, SYSFS_FLASH_PATH_BRIGHTNESS);
-        return -EBADF;
-    }
-
-    if (enabled) {
-        int bytes = snprintf(buffer, sizeof(buffer), "1");
-        ret = write(fd_brightness, buffer, (size_t)bytes);
-        if (ret <= 0) {
-            ALOGE("%s: failed to write to '%s'\n", __FUNCTION__, SYSFS_FLASH_PATH_BRIGHTNESS);
-            return -EBADFD;
-        }
-    } else {
-        int bytes = snprintf(buffer, sizeof(buffer), "0");
-        ret = write(fd_brightness, buffer, (size_t)bytes);
-        if (ret <= 0) {
-            ALOGE("%s: failed to write to '%s'\n", __FUNCTION__, SYSFS_FLASH_PATH_BRIGHTNESS);
-            return -EBADFD;
-        }
-    }
-    close(fd_brightness);
-
-    return NO_ERROR;
+    // gts2 tablets have no torch/flash LED; report not available
+    return -ENOSYS;
 }
 
-static int hal1_torch_mode(const char* camera_id, bool enabled)
+static int hal1_torch_mode(const char* /*camera_id*/, bool /*enabled*/)
 {
-    if (get_legacy_module())
-        return -EINVAL;
-
-    if (!torch_in_use && enabled) {
-        int ret = hal1_module->common.methods->open(&hal1_module->common, camera_id, (hw_device_t **)&torch_hal1_device);
-        if (ret != 0) {
-            ALOGE("Failed to open HAL1 device");
-            return ret;
-        }
-
-        char *settings = HAL1_CALL(torch_hal1_device, get_parameters);
-        torch_params.unflatten(String8(settings));
-        torch_params.set("flash-mode", "torch");
-
-        HAL1_CALL(torch_hal1_device, set_parameters, torch_params.flatten());
-        torch_in_use = true;
-    } else if (torch_in_use && !enabled) {
-        torch_params.set("flash-mode", "off");
-
-        HAL1_CALL(torch_hal1_device, set_parameters, torch_params.flatten());
-
-        torch_hal1_device->common.close((hw_device_t*)torch_hal1_device);
-        torch_in_use = false;
-    }
-
-    return NO_ERROR;
+    // No torch on this device family
+    return -ENOSYS;
 }
 
 static int set_torch_mode(const char* camera_id, bool enabled)
 {
     Mutex::Autolock lock(hal3on1_lock);
-
-    if (enabled) {
-        if (adapter_callbacks.hal3_callbacks)
-            adapter_callbacks.hal3_callbacks->torch_mode_status_change(adapter_callbacks.hal3_callbacks, camera_id, TORCH_MODE_STATUS_AVAILABLE_ON);
-    } else {
-        if (adapter_callbacks.hal3_callbacks)
-            adapter_callbacks.hal3_callbacks->torch_mode_status_change(adapter_callbacks.hal3_callbacks, camera_id, TORCH_MODE_STATUS_AVAILABLE_OFF);
-    }
-
-    if (properties.use_sysfs_torch)
-        return sysfs_torch_mode(camera_id, enabled);
-
-    return hal1_torch_mode(camera_id, enabled);
+    (void)enabled;
+    // All gts2 variants (gts28ltexx/wifi, gts210ltexx/wifi) have no flash.
+    // Advertise NOT_AVAILABLE so the framework does not retry.
+    if (adapter_callbacks.hal3_callbacks)
+        adapter_callbacks.hal3_callbacks->torch_mode_status_change(
+            adapter_callbacks.hal3_callbacks, camera_id,
+            TORCH_MODE_STATUS_NOT_AVAILABLE);
+    return -ENOSYS;
 }
 
 static int init()
@@ -2348,7 +2806,8 @@ static int init()
 
     property_get("persist.camera.hal3on1.use_sysfs_torch", value, "0");
     if (atoi(value) == 1) {
-        ALOGI("HAL3on1: using sysfs torch control instead of HAL1");
+        // gts2 tablets have no torch; flag kept for compatibility but ignored
+        ALOGW("HAL3on1: use_sysfs_torch requested but device has no flash, ignoring");
         properties.use_sysfs_torch = true;
     }
 
