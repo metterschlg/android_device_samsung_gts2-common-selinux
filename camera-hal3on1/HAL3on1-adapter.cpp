@@ -633,9 +633,9 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
     {
         Mutex::Autolock lock(hal1_buffer_lock);
         free(adapter->buffer);
-        adapter->buffer = (uint8_t*)malloc(adapter->buffer_size);
+        adapter->buffer = (uint8_t*)malloc(adapter->buffer_size.load());
         if (!adapter->buffer) {
-            ALOGE("Failed to allocate %d byte preview buffer", adapter->buffer_size);
+            ALOGE("Failed to allocate %d byte preview buffer", adapter->buffer_size.load());
             adapter->buffer_capacity = 0;
             return -ENOMEM;
         }
@@ -1525,7 +1525,9 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
         /* Flatten once; reuse for compare, set and the prev-params copy. */
         String8 flat = current_params.flatten();
         String8 prev_flat = previous_params.flatten();
-        if (strcmp(flat.string(), prev_flat.string()) != 0)
+        /* String8::string() is private in modern libutils; c_str() is
+         * the public accessor. */
+        if (strcmp(flat.c_str(), prev_flat.c_str()) != 0)
             HAL1_CALL(hal1_device, set_parameters, flat);
     }
     previous_params = current_params;
@@ -2707,7 +2709,14 @@ static int get_camera_info(int camera_id, struct camera_info *info)
     /* Serve repeat queries from the cache; rebuilding would leak the
      * previously released static metadata on every call. */
     if (static_parameters_initialized[camera_id]) {
-        info->static_camera_characteristics = static_metadata[camera_id];
+        /* CameraMetadata does not implicitly convert to
+         * camera_metadata_t*; hand out the cached buffer via
+         * getAndLock()/unlock().  The unlock matters: non-const
+         * find() (used for the sensor dimension reads below) refuses
+         * to work on a locked CameraMetadata. */
+        const camera_metadata_t *cached = static_metadata[camera_id].getAndLock();
+        info->static_camera_characteristics = cached;
+        static_metadata[camera_id].unlock(cached);
         return NO_ERROR;
     }
 
