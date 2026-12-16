@@ -100,6 +100,49 @@ static camera_device_t *torch_hal1_device;
 static bool torch_in_use = false;
 static CameraParameters torch_params;
 
+/*
+ * exynos5433 gralloc private_handle_t layout (the beginning is identical to
+ * native_handle_t).  We only need width/height here for BLOB buffers, so keep
+ * a local prefix instead of pulling in gralloc_priv.h (which needs kernel ion
+ * headers that are not available to vendor modules in all builds).
+ */
+#define EXYNOS_GRALLOC_MAGIC 0x3141592
+
+typedef struct {
+    int version;
+    int numFds;
+    int numInts;
+    int fd;
+    int fd1;
+    int fd2;
+    int magic;
+    int flags;
+    int size;
+    int size1;
+    int size2;
+    int offset;
+    int format;
+    int unknown2;
+    int internal_format;
+    int format_top_bit;
+    int frameworkFormat;
+    int width;
+    int height;
+    int stride;
+    int vstride;
+} exynos_gralloc_handle_prefix_t;
+
+static int get_gralloc_buffer_width(buffer_handle_t handle)
+{
+    const exynos_gralloc_handle_prefix_t *h =
+            (const exynos_gralloc_handle_prefix_t *)handle;
+
+    if (h == NULL || h->magic != EXYNOS_GRALLOC_MAGIC)
+        return -1;
+
+    return h->width;
+}
+
 static int get_legacy_module()
 {
     int ret = 0;
@@ -107,7 +150,7 @@ static int get_legacy_module()
     if (hal1_module)
         return NO_ERROR;
 
-    // => /vendor/lib/hw/camera.legacy.msm8916.so
+    // => /vendor/lib/hw/camera.legacy.universal5433.so
     ret = hw_get_module_by_class("camera", "legacy",
                                  (const hw_module_t**)&hal1_module);
     if (ret)
@@ -137,6 +180,7 @@ void hal1_data_callback(int32_t msg_type,
     case CAMERA_MSG_PREVIEW_FRAME:
         memcpy(adapter->buffer, data->data, data->size);
         adapter->buffer_size = data->size;
+        adapter->preview_frame_ready = 1;
 
         break;
 
@@ -386,38 +430,39 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
 
     adapter->buffer_size = adapter->stream_width * adapter->stream_height * 3 / 2;  // For YUV420
     adapter->buffer = (uint8_t*)malloc(adapter->buffer_size);
+    adapter->preview_frame_ready = 0;
 
     ALOGE("----------------------------");
 
     HAL1_CALL(hal1_device, store_meta_data_in_buffers, 0);
 
+    /*
+     * Keep the parameter set minimal and stick to keys the Samsung HAL1
+     * actually understands (compare with the get_parameters() dump above).
+     * The upstream list contained Qualcomm QCamera2-only keys (zsl,
+     * video-hfr, video-hsr, selectable-zone-af, denoise, lensshade,
+     * scene-detect, long-shot, ...) which may make the Samsung HAL reject
+     * the whole set_parameters() call.
+     * Samsung delivers NV21 preview buffers
+     * (BOARD_USE_SAMSUNG_CAMERAFORMAT_NV21), so request nv21 explicitly.
+     */
+
     preview_params.set("preview-fps-range", "12000,30000");
     preview_params.set("preview-frame-rate", "30");
     preview_params.set("preview-format", "yuv420sp");
     preview_params.set("preview-flip", "off");
-    preview_params.set("video-frame-format", "yuv420sp");
-    preview_params.set("video-hfr", "off");
-    preview_params.set("video-hsr", "off");
-    preview_params.set("video-flip", "off");
-    preview_params.set("selectable-zone-af", "auto");
+    preview_params.set("preview-format", "nv21");
     preview_params.set("video-size", "1920x1080");
-    preview_params.set("auto-exposure", "center-weighted");
-    preview_params.set("exposure-mode", "auto");
     preview_params.set("whitebalance", "auto");
     preview_params.set("scene-mode", "auto");
-    preview_params.set("scene-detect", "off");
     preview_params.set("focus-mode", "auto");
     preview_params.set("auto-exposure-lock", "false");
     preview_params.set("auto-whitebalance-lock", "false");
     preview_params.set("flash-mode", "off");
     preview_params.set("antibanding", "auto");
-    preview_params.set("zsl", "on");
-    preview_params.set("long-shot", "off");
     preview_params.set("face-detection", "off");
-    preview_params.set("denoise", "denoise-off");
     preview_params.set("effect", "none");
     preview_params.set("zoom", "0");
-    preview_params.set("lensshade", "enable");
     preview_params.set("exposure-compensation", "0");
     preview_params.set("jpeg-quality", "95");
     preview_params.set("jpeg-thumbnail-height", "288");
@@ -426,6 +471,11 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
     preview_params.set("iso", "auto");
 
     HAL1_CALL(hal1_device, set_parameters, preview_params.flatten());
+    int rc = HAL1_CALL(hal1_device, set_parameters, preview_params.flatten());
+    if (rc != NO_ERROR)
+        ALOGE("HAL1 set_parameters failed: %d - check parameter keys/values "
+              "against the get_parameters() dump!", rc);
+
     current_params = preview_params;
 
     HAL1_CALL(hal1_device, set_callbacks, hal1_notify_callback, hal1_data_callback, hal1_data_timestamp_callback, get_memory, hal1_device);
@@ -435,16 +485,17 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
     HAL1_CALL(hal1_device, enable_msg_type, CAMERA_MSG_SHUTTER);
 
     /*
-     * Some HAL1 implementations require ANativeWindow to display (and call back)
-     * preview frames.
-     * TODO: implement fake preview window for such implementations.
-     *
-     * HAL1_CALL(hal1_device, set_preview_window, (struct preview_stream_ops *)????);
-     *
-     * On QCamera2 HAL1: add persist.camera.no-display=1 property to build.prop.
+     * We run without a display surface (the Camera3 framework gets the
+     * preview through process_capture_request()).  Passing NULL is
+     * how the HAL1 API selects the no-display / internal-buffer mode.
+     * Exynos' HAL1 explicitly supports this and will use ION buffers
+     * for preview and deliver CAMERA_MSG_PREVIEW_FRAME callbacks.
      */
+    HAL1_CALL(hal1_device, set_preview_window, (struct preview_stream_ops *)NULL);
 
-    HAL1_CALL(hal1_device, start_preview);
+    rc = HAL1_CALL(hal1_device, start_preview);
+    if (rc != NO_ERROR)
+        ALOGE("HAL1 start_preview failed: %d", rc);
 
     return NO_ERROR;
 }
@@ -1195,16 +1246,43 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
             while (adapter->jpeg_size == 0) {
                 usleep(100);
             }
+            /*
+             * For a BLOB stream, the framework sizes the gralloc buffer to
+             * the calculated JPEG buffer size and reads the camera3_jpeg_blob
+             * footer from the END of that buffer.  The Camera3 stream
+             * width/height are the JPEG *image* dimensions, not the buffer
+             * size, so use the gralloc handle to get the real buffer width.
+             */
+            int jpeg_buffer_size = get_gralloc_buffer_width(*output_buffer.buffer);
+            if (jpeg_buffer_size <= 0) {
+                ALOGE("HAL3on1: cannot determine BLOB buffer size (gralloc magic mismatch)");
+                jpeg_buffer_size = 0;
+            }
 
-            memcpy(buf, adapter->jpeg, adapter->jpeg_size);
+            if (jpeg_buffer_size > 0 &&
+                    adapter->jpeg_size + (int)sizeof(camera3_jpeg_blob_t) <= jpeg_buffer_size) {
+                memcpy(buf, adapter->jpeg, adapter->jpeg_size);
 
-            camera3_jpeg_blob *jpegBlob = reinterpret_cast<camera3_jpeg_blob*>(buf + sizeof(camera3_jpeg_blob));
-            jpegBlob->jpeg_blob_id  = CAMERA3_JPEG_BLOB_ID;
-            jpegBlob->jpeg_size     = (uint32_t)adapter->jpeg_size;
+                camera3_jpeg_blob_t jpegBlob;
+                jpegBlob.jpeg_blob_id = CAMERA3_JPEG_BLOB_ID;
+                jpegBlob.jpeg_size = (uint32_t)adapter->jpeg_size;
+
+                memcpy((uint8_t *)buf + jpeg_buffer_size - sizeof(camera3_jpeg_blob_t),
+                       &jpegBlob, sizeof(camera3_jpeg_blob_t));
+            } else {
+                ALOGE("HAL3on1: JPEG (%d bytes) does not fit in %d byte BLOB buffer",
+                      adapter->jpeg_size, jpeg_buffer_size);
+            }
+
             adapter->jpeg_size = 0;
 
             HAL1_CALL(hal1_device, disable_msg_type, CAMERA_MSG_COMPRESSED_IMAGE);
         } else {
+            // Make sure a preview frame has actually been delivered by HAL1.
+            while (adapter->preview_frame_ready == 0) {
+                usleep(100);
+            }
+
             // Crop yuv buffer for streams smaller than preview
             int crop_x, crop_y;
             yuv420sp_buffer *crop_buf = NULL;
@@ -1411,7 +1489,7 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
     token = strtok(ab_modes, ",");
 
     int antibanding_counter = 0;
-    uint8_t available_antibanding_modes[4];
+    uint8_t available_antibanding_modes[4] = {};
 
     while (token != NULL) {
         if (!strcmp(token, "off"))
@@ -1430,7 +1508,8 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
         token = strtok(NULL, ",");
     }
 
-    metadata->update(ANDROID_CONTROL_AE_AVAILABLE_ANTIBANDING_MODES, available_antibanding_modes, NELEM(available_antibanding_modes));
+    metadata->update(ANDROID_CONTROL_AE_AVAILABLE_ANTIBANDING_MODES, available_antibanding_modes,
+                     antibanding_counter > 0 ? antibanding_counter : 1);
 
     static const float min_focus_distance = 10.0;
     metadata->update(ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE, &min_focus_distance, 1);
@@ -1441,7 +1520,7 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
     token = strtok(fm_modes, ",");
 
     int fm_counter = 0;
-    uint8_t avail_af_modes[6];
+    uint8_t avail_af_modes[6] = {};
 
     while (token != NULL) {
         if (!strcmp(token, "auto"))
@@ -1473,7 +1552,7 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
     metadata->update(ANDROID_CONTROL_AF_AVAILABLE_MODES, avail_af_modes, fm_counter);
 
     const char* manual_focus_modes = params.get("manual-focus-modes");
-    uint8_t focus_distance_calibration;
+    uint8_t focus_distance_calibration = 0;
 
     if (manual_focus_modes)
         focus_distance_calibration = ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION_CALIBRATED;
@@ -1491,7 +1570,7 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
     token = strtok(wb_modes, ",");
 
     int wb_counter = 0;
-    uint8_t available_awb_modes[9];
+    uint8_t available_awb_modes[9] = {};
 
     while (token != NULL) {
         if (!strcmp(token, "auto"))
@@ -1532,7 +1611,7 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
     token = strtok(scene_modes, ",");
 
     int scene_counter = 0;
-    uint8_t available_scene_modes[16];
+    uint8_t available_scene_modes[16] = {};
 
     while (token != NULL) {
         if (!strcmp(token, "landscape"))
@@ -1682,8 +1761,7 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
 
         n++;
     }
-    metadata->update(ANDROID_SCALER_AVAILABLE_PROCESSED_SIZES, available_resolutions,
-                     sizeof(available_resolutions) / sizeof(available_resolutions[0]));
+    metadata->update(ANDROID_SCALER_AVAILABLE_PROCESSED_SIZES, available_resolutions, n);
 
     max_jpeg_size_sz = max_jpeg_size_sz * 3/2 + sizeof(camera3_jpeg_blob_t);
 
@@ -1717,8 +1795,7 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
     metadata->update(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE,
                      active_array_size, sizeof(active_array_size)/sizeof(active_array_size[0]));
 
-    metadata->update(ANDROID_SCALER_AVAILABLE_RAW_SIZES, available_resolutions,
-                     sizeof(available_resolutions) / sizeof(available_resolutions[0]));
+    metadata->update(ANDROID_SCALER_AVAILABLE_RAW_SIZES, available_resolutions, n);
 
     const int32_t available_thumbnail_sizes[] = {0, 0,
                                                  176, 144,
@@ -1735,22 +1812,20 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
 
     const char* fps_ranges_str = params.get("preview-fps-range");
 
-    int32_t available_fps_ranges[2];
-    size_t j = 0;
+    int32_t available_fps_ranges[2] = {15, 30};
     if (fps_ranges_str) {
         int min_fps = 0;
         int max_fps = 0;
         sscanf(fps_ranges_str, "%d,%d", &min_fps, &max_fps);
 
-        for (size_t i = 0; i < preview_sizes.size(); i++) {
-            available_fps_ranges[j] = min_fps / 1000;
-            available_fps_ranges[j+1] = max_fps / 1000;
-            j+=2;
+        if (max_fps > 0) {
+            available_fps_ranges[0] = min_fps / 1000;
+            available_fps_ranges[1] = max_fps / 1000;
         }
     }
 
     metadata->update(ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES,
-                     available_fps_ranges, sizeof(available_fps_ranges));
+                     available_fps_ranges, NELEM(available_fps_ranges));
 
     size_t max_stream_configs_size = (picture_sizes.size() + preview_sizes.size() + video_sizes.size()) * scalar_formats_count * 4;
     int32_t available_stream_configs[max_stream_configs_size];
@@ -1938,7 +2013,7 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
 
     uint8_t available_vstab_modes[] = {ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF};
     metadata->update(ANDROID_CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,
-                     available_vstab_modes, sizeof(available_vstab_modes));
+                     available_vstab_modes, NELEM(available_vstab_modes));
 
     // TODO: implement zoom properly
     const char* zoom_support_str = params.get("zoom-supported");
@@ -1964,6 +2039,15 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
     metadata->update(ANDROID_REQUEST_MAX_NUM_INPUT_STREAMS,
                      &max_input_streams,
                      1);
+
+    /* RAW, non-RAW reprocessing, non-RAW output.  We expose no RAW/input. */
+    int32_t max_output_streams[3] = {0, 1, 3};
+    metadata->update(ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS,
+                     max_output_streams, NELEM(max_output_streams));
+
+    int64_t max_frame_duration = NSEC_PER_33MSEC;
+    metadata->update(ANDROID_SENSOR_INFO_MAX_FRAME_DURATION,
+                     &max_frame_duration, 1);
 
     int32_t io_format_map[] = {};
     metadata->update(ANDROID_SCALER_AVAILABLE_INPUT_OUTPUT_FORMATS_MAP,
@@ -2060,6 +2144,7 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
         ANDROID_CONTROL_AE_COMPENSATION_STEP,
         ANDROID_CONTROL_AF_AVAILABLE_MODES,
         ANDROID_CONTROL_AVAILABLE_EFFECTS,
+        ANDROID_CONTROL_AVAILABLE_MODES,
         ANDROID_SCALER_CROPPING_TYPE,
         ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE,
         ANDROID_CONTROL_AVAILABLE_SCENE_MODES,
@@ -2075,7 +2160,7 @@ static void camera_convert_parameters(int camera_id, const char *settings, Camer
         //    ANDROID_LENS_INFO_SHADING_MAP_SIZE,
         ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION,
         ANDROID_LENS_FACING,
-//       ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS, 
+        ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS,
         ANDROID_REQUEST_MAX_NUM_INPUT_STREAMS,
         //     ANDROID_REQUEST_PIPELINE_MAX_DEPTH,
         ANDROID_REQUEST_AVAILABLE_CAPABILITIES,

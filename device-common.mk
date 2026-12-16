@@ -58,12 +58,42 @@ PRODUCT_PROPERTY_OVERRIDES += \
     ro.kernel.ebpf.supported=false
 
 # Camera
+# HAL3on1 adapter (camera.exynos5) presenting HAL 3.3 to the framework and
+# backing it with the Samsung HAL1 blob. The blob must be installed as
+# camera.legacy.universal5433.so so the adapter can load it via
+# hw_get_module_by_class("camera", "legacy") - rename it in
+# vendor/samsung/gts2-common (it must NOT stay at camera.universal5433.so,
+# otherwise it shadows the adapter because ro.hardware=universal5433 is
+# tried before ro.board.platform=exynos5 by hw_get_module()).
+#
+# camera.device@1.0-impl-legacy (hardware/lineage/interfaces) is a HAL1-only
+# wrapper and gets rejected by the Android 14 camera framework - do not use.
+# The HAL3 device of the adapter is wrapped by camera.device@3.x-impl.
 PRODUCT_PACKAGES += \
     android.hardware.camera.provider@2.5-service \
-    camera.device@1.0-impl-legacy \
+    camera.device@3.2-impl \
+    camera.device@3.3-impl \
     camera.exynos5 \
     libexynoscamera_shim \
     libstagefright_shim
+
+# Camera - rename the Samsung HAL1 blob
+# ro.hardware/ro.boot.hardware is "universal5433" on these devices.  If the
+# prebuilt HAL1 stays at /vendor/lib/hw/camera.universal5433.so, hw_get_module()
+# loads it instead of the HAL3on1 adapter (and the adapter is never used).
+# Install it under the legacy HAL1 name so hw_get_module_by_class("camera",
+# "legacy") finds it from inside the adapter.
+PRODUCT_COPY_FILES := $(filter-out \
+    vendor/samsung/gts2-common/proprietary/system/vendor/lib/hw/camera.universal5433.so:system/vendor/lib/hw/camera.universal5433.so \
+    vendor/samsung/gts2-common/proprietary/system/vendor/lib/hw/camera.universal5433.so:vendor/lib/hw/camera.universal5433.so, \
+    $(PRODUCT_COPY_FILES))
+PRODUCT_COPY_FILES += \
+    vendor/samsung/gts2-common/proprietary/system/vendor/lib/hw/camera.universal5433.so:$(TARGET_COPY_OUT_VENDOR)/lib/hw/camera.legacy.universal5433.so
+
+# HAL3on1 runtime configuration (see camera-hal3on1/HAL3on1-adapter.cpp init())
+PRODUCT_PROPERTY_OVERRIDES += \
+    persist.camera.hal3on1.use_memfd=1 \
+    persist.camera.hal3on1.use_limited_level=1
 
 # Charger
 PRODUCT_PACKAGES += \

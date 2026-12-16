@@ -1,0 +1,19 @@
+#============= hal_camera_default ==============
+# HAL3on1: android.hardware.camera.provider@2.5-service (and with it the
+# adapter and the Samsung HAL1 blob) runs in the hal_camera_default domain,
+# not in cameraserver like on the old passthrough setup.
+#
+# Access to video/camera/ION device nodes is already granted through the
+# hal_camera attribute (system/sepolicy/public/hal_camera.te), binder use
+# through binder_use(hal_camera_server). Rules below are ported from the old
+# cameraserver.te policy plus what the exynos HAL1 blob needs.
+#
+# Expect more denials on first boot: run permissive, exercise the camera and
+# extend this file with audit2allow - do not blindly copy the old broad
+# "cameraserver device:chr_file rw_file_perms" / "vendor_file:file rx_file_perms"
+# rules (the latter violates the hal_camera_server execute neverallow).
+allow hal_camera_default sysfs:file r_file_perms;
+allow hal_camera_default sysfs:dir search;
+allow hal_camera_default media_rw_data_file:dir search;
+allow hal_camera_default vendor_firmware_file:dir search;
+allow hal_camera_default vendor_firmware_file:file r_file_perms;

@@ -8,22 +8,13 @@
             <instance>default</instance>
         </interface>
     </hal>
-    <hal format="hidl">
-        <name>android.hardware.camera.device</name>
-        <transport arch="32">passthrough</transport>
-        <version>1.0</version>
-        <interface>
-            <name>ICameraDevice</name>
-            <instance>legacy/0</instance>
-        </interface>
-    </hal>
-    <hal format="hidl">
-        <name>android.frameworks.cameraservice.service</name>
-        <transport>hwbinder</transport>
-        <version>2.1</version>
-        <interface>
-            <name>ICameraService</name>
-            <instance>default</instance>
-        </interface>
-    </hal>
+    <!--
+        Do NOT add camera HALs here: this file extends the FRAMEWORK
+        compatibility matrix, i.e. everything listed here becomes a hard
+        requirement on the vendor manifest. The HAL3on1 setup only needs the
+        camera.provider@2.5/legacy/0 entry in manifest.xml; camera.device
+        sessions are handed out by the provider process itself and
+        android.frameworks.cameraservice.service is provided by the framework
+        (cameraserver), not by the vendor.
+    -->
 </compatibility-matrix>
