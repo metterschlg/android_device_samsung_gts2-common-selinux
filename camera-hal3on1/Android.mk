@@ -38,7 +38,16 @@ LOCAL_CPPFLAGS += -DLOG_NDEBUG
 
 LOCAL_HEADER_LIBRARIES := libnativebase_headers
 LOCAL_MODULE_RELATIVE_PATH := hw
-LOCAL_MODULE := camera.$(TARGET_BOARD_PLATFORM)
+# Install as camera.universal5433.so: hw_get_module("camera") resolves the
+# variant from ro.hardware first, which is "universal5433" on these devices
+# (androidboot.hardware=universal5433), and only then falls back to
+# ro.board.platform ("exynos5").  The name that always wins must belong to
+# the adapter; the Samsung HAL1 blob lives at camera.legacy.universal5433.so
+# and is loaded explicitly via hw_get_module_by_class("camera", "legacy")
+# in get_legacy_module().  Do NOT use camera.$(TARGET_BOARD_PLATFORM) here -
+# that only wins when camera.universal5433.so is absent, and a stray blob
+# install under that name would silently shadow the adapter.
+LOCAL_MODULE := camera.universal5433
 LOCAL_MODULE_TAGS := optional
 LOCAL_32_BIT_ONLY := true
 LOCAL_PROPRIETARY_MODULE := true

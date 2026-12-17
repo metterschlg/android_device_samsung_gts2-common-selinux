@@ -58,13 +58,13 @@ PRODUCT_PROPERTY_OVERRIDES += \
     ro.kernel.ebpf.supported=false
 
 # Camera
-# HAL3on1 adapter (camera.exynos5) presenting HAL 3.3 to the framework and
-# backing it with the Samsung HAL1 blob. The blob must be installed as
+# HAL3on1 adapter (camera.universal5433.so) presenting HAL 3.3 to the
+# framework and backing it with the Samsung HAL1 blob.  The adapter must
+# own the camera.universal5433.so name because hw_get_module("camera")
+# resolves ro.hardware (=universal5433, from androidboot.hardware) before
+# ro.board.platform (=exynos5).  The blob is installed as
 # camera.legacy.universal5433.so so the adapter can load it via
-# hw_get_module_by_class("camera", "legacy") - rename it in
-# vendor/samsung/gts2-common (it must NOT stay at camera.universal5433.so,
-# otherwise it shadows the adapter because ro.hardware=universal5433 is
-# tried before ro.board.platform=exynos5 by hw_get_module()).
+# hw_get_module_by_class("camera", "legacy").
 #
 # camera.device@1.0-impl-legacy (hardware/lineage/interfaces) is a HAL1-only
 # wrapper and gets rejected by the Android 14 camera framework - do not use.
@@ -73,25 +73,17 @@ PRODUCT_PACKAGES += \
     android.hardware.camera.provider@2.5-service \
     camera.device@3.2-impl \
     camera.device@3.3-impl \
-    camera.exynos5 \
+    camera.universal5433 \
     libexynoscamera_shim \
     libstagefright_shim
 
-# Camera - rename the Samsung HAL1 blob
-# ro.hardware/ro.boot.hardware is "universal5433" on these devices.  If the
-# prebuilt HAL1 stays at /vendor/lib/hw/camera.universal5433.so, hw_get_module()
-# in the camera provider loads it instead of the HAL3on1 adapter (and the
-# adapter is never used - the framework then rejects the HAL1 devices).
-# Install it under the legacy HAL1 name so hw_get_module_by_class("camera",
-# "legacy") finds it from inside the adapter.
-#
-# NOTE: the removal of the camera.universal5433.so copy entries can NOT be
-# done here.  They are appended by the vendor makefiles
-# (vendor/samsung/gts2-common/gts2-common-vendor.mk and the gts28ltexx one),
-# which the build system loads only AFTER this file has been parsed
-# (inherit-product is deferred), so a filter-out in this file never matches
-# them.  The actual removal happens in Android.mk, which is parsed after all
-# product makefiles but before the copy rules are generated.
+# Camera - install the Samsung HAL1 blob under its legacy name so
+# hw_get_module_by_class("camera", "legacy") finds it from inside the
+# adapter.  Any vendor-side copy entry that installs the blob as
+# camera.universal5433.so is removed by the filter-out at the END of this
+# file (it must run after the vendor inherit-product below, otherwise the
+# blob entries are not in PRODUCT_COPY_FILES yet; and it cannot be done in
+# Android.mk at all because PRODUCT_* variables are readonly there).
 PRODUCT_COPY_FILES += \
     vendor/samsung/gts2-common/proprietary/system/vendor/lib/hw/camera.universal5433.so:$(TARGET_COPY_OUT_VENDOR)/lib/hw/camera.legacy.universal5433.so
 
@@ -353,3 +345,28 @@ $(call inherit-product, hardware/samsung_slsi/exynos5433/exynos5433.mk)
 
 # Vendor
 $(call inherit-product, vendor/samsung/gts2-common/gts2-common-vendor.mk)
+
+# Camera - drop every vendor copy entry that installs the Samsung HAL1 blob
+# as camera.universal5433.so (any destination path: vendor/lib/hw,
+# system/vendor/lib/hw, ...).  This MUST stay BELOW the vendor
+# inherit-product above - the blob entries only exist in PRODUCT_COPY_FILES
+# after gts2-common-vendor.mk has been parsed.  It cannot move to Android.mk:
+# PRODUCT_* variables are .KATI_READONLY during Android.mk parsing, which
+# broke the build with "cannot assign to readonly variable".
+#
+# The entry we re-added above (.../camera.universal5433.so ->
+# .../camera.legacy.universal5433.so) is NOT matched: the pattern matches the
+# full "src:dst" entry, and that one ends in camera.legacy.universal5433.so.
+#
+# NOTE: if gts28ltexx.mk inherits vendor/samsung/gts28ltexx/gts28ltexx-vendor.mk
+# AFTER this file and that makefile also copies the blob under the
+# camera.universal5433.so name, repeat this filter-out at the end of
+# gts28ltexx.mk (or drop the entry from the vendor repo).  Check with:
+#   grep -rn "camera.universal5433.so" vendor/samsung/
+PRODUCT_COPY_FILES := $(filter-out \
+    %camera.universal5433.so:system/vendor/lib/hw/camera.universal5433.so \
+    %camera.universal5433.so:$(TARGET_COPY_OUT_SYSTEM)/vendor/lib/hw/camera.universal5433.so \
+    %camera.universal5433.so:$(TARGET_COPY_OUT_VENDOR)/lib/hw/camera.universal5433.so \
+    %camera.universal5433.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/camera.universal5433.so \
+    %camera.universal5433.so:$(TARGET_COPY_OUT_ODM)/lib/hw/camera.universal5433.so, \
+    $(PRODUCT_COPY_FILES))
