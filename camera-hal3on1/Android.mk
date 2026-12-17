@@ -6,7 +6,7 @@ LOCAL_PATH := $(HAL3ON1_PATH)
 LOCAL_C_INCLUDES := \
     system/media/camera/include \
     frameworks/native/include \
-    external/libyuv/files/include
+    external/libyuv/include
 
 LOCAL_SRC_FILES := \
     HAL3on1-adapter.cpp
@@ -31,7 +31,10 @@ LOCAL_STATIC_LIBRARIES := \
     libarect \
     libyuv_static
 
-LOCAL_CPP_FLAGS += -DLOG_NDEBUG
+# NOTE: the correct variable is LOCAL_CPPFLAGS - LOCAL_CPP_FLAGS is not a
+# recognized build variable, so the -DLOG_NDEBUG used to be silently dropped
+# and all ALOGV logging stayed compiled in.
+LOCAL_CPPFLAGS += -DLOG_NDEBUG
 
 LOCAL_HEADER_LIBRARIES := libnativebase_headers
 LOCAL_MODULE_RELATIVE_PATH := hw

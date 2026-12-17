@@ -80,13 +80,18 @@ PRODUCT_PACKAGES += \
 # Camera - rename the Samsung HAL1 blob
 # ro.hardware/ro.boot.hardware is "universal5433" on these devices.  If the
 # prebuilt HAL1 stays at /vendor/lib/hw/camera.universal5433.so, hw_get_module()
-# loads it instead of the HAL3on1 adapter (and the adapter is never used).
+# in the camera provider loads it instead of the HAL3on1 adapter (and the
+# adapter is never used - the framework then rejects the HAL1 devices).
 # Install it under the legacy HAL1 name so hw_get_module_by_class("camera",
 # "legacy") finds it from inside the adapter.
-PRODUCT_COPY_FILES := $(filter-out \
-    vendor/samsung/gts2-common/proprietary/system/vendor/lib/hw/camera.universal5433.so:system/vendor/lib/hw/camera.universal5433.so \
-    vendor/samsung/gts2-common/proprietary/system/vendor/lib/hw/camera.universal5433.so:vendor/lib/hw/camera.universal5433.so, \
-    $(PRODUCT_COPY_FILES))
+#
+# NOTE: the removal of the camera.universal5433.so copy entries can NOT be
+# done here.  They are appended by the vendor makefiles
+# (vendor/samsung/gts2-common/gts2-common-vendor.mk and the gts28ltexx one),
+# which the build system loads only AFTER this file has been parsed
+# (inherit-product is deferred), so a filter-out in this file never matches
+# them.  The actual removal happens in Android.mk, which is parsed after all
+# product makefiles but before the copy rules are generated.
 PRODUCT_COPY_FILES += \
     vendor/samsung/gts2-common/proprietary/system/vendor/lib/hw/camera.universal5433.so:$(TARGET_COPY_OUT_VENDOR)/lib/hw/camera.legacy.universal5433.so
 
