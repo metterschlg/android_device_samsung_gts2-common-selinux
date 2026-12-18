@@ -76,6 +76,11 @@ typedef struct {
      * in process_capture_request(). */
     std::atomic<int> preview_frame_ready;
 
+    /* Set once a HAL1 preview frame has been copied into buffer.  Unlike
+     * preview_frame_ready this stays set, so a still-capture request can
+     * use the last viewfinder frame after take_picture() stopped preview. */
+    std::atomic<bool> preview_frame_valid;
+
     /* Protected by hal1_buffer_lock: written in configure_streams(),
      * read in process_capture_request() and hal1_data_callback(). */
     int stream_width;
@@ -260,6 +265,7 @@ void hal1_data_callback(int32_t msg_type,
         /* Release-store so the request thread's acquire load in
          * wait_for() observes the memcpy above. */
         adapter->preview_frame_ready.store(1, std::memory_order_release);
+        adapter->preview_frame_valid.store(true, std::memory_order_release);
 
         break;
 
@@ -537,6 +543,13 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
     HAL1_CALL(hal1_device, cancel_picture);
     HAL1_CALL(hal1_device, stop_preview);
     adapter->flushed = false;
+    /* Stream dimensions are per-session; do not let a previous session's
+     * larger preview/video size suppress selection for this one. */
+    {
+        Mutex::Autolock l(hal1_buffer_lock);
+        adapter->stream_width = 0;
+        adapter->stream_height = 0;
+    }
 
     char *settings = HAL1_CALL(hal1_device, get_parameters);
     CameraParameters preview_params;
@@ -640,25 +653,18 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
 
     {
         Mutex::Autolock l(hal1_buffer_lock);
-        adapter->buffer_size = adapter->stream_width * adapter->stream_height * 3 / 2;  // For YUV420
-        if (adapter->buffer_size <= 0) {
+        if (adapter->stream_width <= 0 || adapter->stream_height <= 0) {
             ALOGE("No preview-sized output stream configured (%dx%d)",
                   adapter->stream_width, adapter->stream_height);
             return -EINVAL;
         }
     }
-    {
-        Mutex::Autolock lock(hal1_buffer_lock);
-        free(adapter->buffer);
-        adapter->buffer = (uint8_t*)malloc(adapter->buffer_size.load());
-        if (!adapter->buffer) {
-            ALOGE("Failed to allocate %d byte preview buffer", adapter->buffer_size.load());
-            adapter->buffer_capacity = 0;
-            return -ENOMEM;
-        }
-        adapter->buffer_capacity = adapter->buffer_size;
-    }
+    /* Buffer allocation is deferred until after set_parameters(): the HAL
+     * may adjust the preview size, and allocating for the requested size
+     * could leave the callback buffer too small (frames dropped) or make
+     * the request path copy stale bytes past the delivered frame. */
     adapter->preview_frame_ready = 0;
+    adapter->preview_frame_valid = false;
     adapter->jpeg_size = 0;
 
     ALOGE("----------------------------");
@@ -723,6 +729,28 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
             actual_params = parsed;
             ALOGI("HAL3on1: HAL1 preview size is %dx%d", actual_w, actual_h);
         }
+    }
+
+    /* Allocate the callback buffer for the size HAL1 will really deliver. */
+    {
+        Mutex::Autolock l(hal1_buffer_lock);
+        int64_t frame_size = (int64_t)adapter->stream_width *
+                             adapter->stream_height * 3 / 2;
+        if (frame_size <= 0 || frame_size > INT32_MAX) {
+            ALOGE("Invalid HAL1 preview buffer size %dx%d", adapter->stream_width,
+                  adapter->stream_height);
+            adapter->buffer_capacity = 0;
+            return -EINVAL;
+        }
+        adapter->buffer_size = (int)frame_size;
+        free(adapter->buffer);
+        adapter->buffer = (uint8_t *)malloc((size_t)frame_size);
+        if (!adapter->buffer) {
+            ALOGE("Failed to allocate %d byte preview buffer", adapter->buffer_size.load());
+            adapter->buffer_capacity = 0;
+            return -ENOMEM;
+        }
+        adapter->buffer_capacity = (int)frame_size;
     }
 
     current_params = actual_params;
@@ -1634,6 +1662,9 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
             has_blob_output = true;
 
     bool still_capture_triggered = false;
+    /* A request may have both preview and video outputs; they must all be
+     * filled from the same HAL1 frame, so only wait once per request. */
+    bool frame_acquired = false;
 
     if (cm.exists(ANDROID_CONTROL_CAPTURE_INTENT)) {
         capture_intent = cm.find(ANDROID_CONTROL_CAPTURE_INTENT).data.u8[0];
@@ -1764,16 +1795,29 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
                 ALOGE("failed to restart HAL1 preview after still capture: %d",
                       restart_rc);
         } else {
-            // Make sure a preview frame has actually been delivered by HAL1.
-            if (!wait_for(&adapter->preview_frame_ready, PREVIEW_FRAME_TIMEOUT_MS)) {
-                ALOGE("frame %u: timed out waiting for HAL1 preview frame",
+            /* HAL1 stops preview when take_picture() is called, so a
+             * still-capture request cannot wait for a fresh frame for its
+             * preview output.  Use the last viewfinder frame instead.  For
+             * ordinary preview/video requests, acquire one frame per
+             * request and share it across all non-BLOB outputs. */
+            if (!still_capture_triggered && !frame_acquired) {
+                if (!wait_for(&adapter->preview_frame_ready, PREVIEW_FRAME_TIMEOUT_MS)) {
+                    ALOGE("frame %u: timed out waiting for HAL1 preview frame",
+                          request->frame_number);
+                    request_failed = true;
+                    break;
+                }
+                /* Clear before consuming so the next request's wait_for()
+                 * blocks until HAL1 delivers the *next* frame. */
+                adapter->preview_frame_ready = 0;
+                frame_acquired = true;
+            } else if (still_capture_triggered &&
+                       !adapter->preview_frame_valid.load(std::memory_order_acquire)) {
+                ALOGE("frame %u: no preview frame available for still capture",
                       request->frame_number);
                 request_failed = true;
                 break;
             }
-            /* Clear before consuming so the next wait_for() blocks until
-             * HAL1 delivers the *next* frame (prevents stale-frame reuse). */
-            adapter->preview_frame_ready = 0;
 
             // Crop yuv buffer for streams smaller than preview.
             // Serialize against the HAL1 callback overwriting adapter->buffer.
@@ -2008,6 +2052,7 @@ static int camera_device_open(const hw_module_t *module, const char *id, hw_devi
     adapter->stream_height = 0;
     adapter->buffer_capacity = 0;
     adapter->jpeg_capacity = 0;
+    adapter->preview_frame_valid = false;
     adapter->flushed = false;
     current_camera_id = camera_id; // legacy global, keep for dump fallback
     camera_adapters[camera_id] = adapter;
