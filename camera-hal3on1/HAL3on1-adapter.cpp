@@ -36,7 +36,7 @@
 #define GRALLOC_USAGE_VIDEO_ENCODER 0x00010000
 /* HAL_PIXEL_FORMAT_NV12 equivalent used by the Samsung gralloc/camera
  * pipeline (no upstream name exists for it). */
-#define HAL_PIXEL_FORMAT_EXYNOS_NV12 0x102
+#define HAL_PIXEL_FORMAT_EXYNOS_NV12M 0x105
 
 #define MAX_SIZES_CNT 40
 #define NSEC_PER_33MSEC 33000000LL
@@ -588,9 +588,35 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
             }
 
             case HAL_PIXEL_FORMAT_YCbCr_420_888:
+            case HAL_PIXEL_FORMAT_YCrCb_420_SP:
+                /* The framework rejects a HAL format override for these
+                 * formats (only IMPLEMENTATION_DEFINED may be overridden).
+                 * Keep the requested format and fill the planes through
+                 * lockYCbCr() in process_capture_request().  They still
+                 * have to participate in preview size selection. */
+                {
+                    Mutex::Autolock l(hal1_buffer_lock);
+                    if (stream->width > adapter->stream_width &&
+                        stream->height > adapter->stream_height) {
+                        adapter->stream_width = stream->width;
+                        adapter->stream_height = stream->height;
+                        preview_params.setPreviewSize(stream->width, stream->height);
+                    }
+                }
+                break;
+
             case HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED:
-                // Override format for legacy gralloc
-                stream->format = HAL_PIXEL_FORMAT_YCrCb_420_SP;
+                /* Keep IMPLEMENTATION_DEFINED for preview/texture streams.
+                 * The old Exynos gralloc then allocates its native NV21M
+                 * layout, which the display stack understands; forcing the
+                 * standard YCrCb_420_SP format here gives a buffer the
+                 * Samsung display path cannot consume (black preview).
+                 * Ensure it picks that YUV layout even if the framework
+                 * supplied no HW usage bits.  Video streams still need the
+                 * contiguous NV12 layout. */
+                stream->usage |= GRALLOC_USAGE_HW_TEXTURE;
+                if (stream->usage & GRALLOC_USAGE_VIDEO_ENCODER)
+                    stream->format = HAL_PIXEL_FORMAT_EXYNOS_NV12M;
 
                 /* Both formats are served from the HAL1 preview stream,
                  * so both must drive the preview size selection.  A
@@ -606,16 +632,7 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
                         adapter->stream_height = stream->height;
                         preview_params.setPreviewSize(stream->width, stream->height);
                     }
-                    if (stream->width < adapter->stream_width &&
-                        stream->height < adapter->stream_height) {
-                        stream->width = adapter->stream_width;
-                        stream->height = adapter->stream_height;
-                    }
                 }
-
-                if (stream->usage == GRALLOC_USAGE_VIDEO_ENCODER)
-                    stream->format = HAL_PIXEL_FORMAT_EXYNOS_NV12;
-
                 break;
             }
         }
@@ -686,7 +703,29 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
         ALOGE("HAL1 set_parameters failed: %d - check parameter keys/values "
               "against the get_parameters() dump!", rc);
 
-    current_params = preview_params;
+    /* The HAL may have adjusted the preview size to one it can actually
+     * produce (m_adjustPreviewSize).  Allocate the callback buffer for the
+     * size it really uses, otherwise every frame is dropped by the
+     * capacity check in hal1_data_callback() and the preview stays black. */
+    CameraParameters actual_params = preview_params;
+    char *actual_settings = HAL1_CALL(hal1_device, get_parameters);
+    if (actual_settings) {
+        CameraParameters parsed;
+        parsed.unflatten(String8(actual_settings));
+        free(actual_settings);
+
+        int actual_w = 0, actual_h = 0;
+        parsed.getPreviewSize(&actual_w, &actual_h);
+        if (actual_w > 0 && actual_h > 0) {
+            Mutex::Autolock l(hal1_buffer_lock);
+            adapter->stream_width = actual_w;
+            adapter->stream_height = actual_h;
+            actual_params = parsed;
+            ALOGI("HAL3on1: HAL1 preview size is %dx%d", actual_w, actual_h);
+        }
+    }
+
+    current_params = actual_params;
 
     /* Callbacks receive the HAL1 camera_device_t* as `user`; they use it
      * to look up their adapter in camera_adapters[]. */
@@ -703,7 +742,10 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
      * Exynos' HAL1 explicitly supports this and will use ION buffers
      * for preview and deliver CAMERA_MSG_PREVIEW_FRAME callbacks.
      */
-    HAL1_CALL(hal1_device, set_preview_window, (struct preview_stream_ops *)NULL);
+    int pw_rc = HAL1_CALL(hal1_device, set_preview_window,
+                          (struct preview_stream_ops *)NULL);
+    if (pw_rc != NO_ERROR)
+        ALOGE("HAL1 set_preview_window(NULL) failed: %d", pw_rc);
 
     rc = HAL1_CALL(hal1_device, start_preview);
     if (rc != NO_ERROR) {
@@ -979,15 +1021,57 @@ yuv420sp_buffer* yuv420sp_crop(const uint8_t* src_yuv420sp, int src_width, int s
     return dst_buffer;
 }
 
-void nv21_to_nv12(unsigned char* nv21, unsigned char* nv12, int width, int height) {
-    int frameSize = width * height;
-    int i;
+/* Copy a tightly packed NV21 preview frame into a (possibly strided /
+ * multi-planar) YUV_420_888 output buffer described by lockYCbCr().
+ *
+ * The HAL1 callback always delivers NV21.  For IMPLEMENTATION_DEFINED the
+ * old Exynos gralloc allocates its native NV21M layout, and for
+ * YCbCr_420_888 it allocates a single-plane NV21 buffer; in both cases
+ * lockYCbCr() reports cr = start of the interleaved VU data and
+ * cb = cr + 1, so the deinterleaved writes below reproduce the original
+ * NV21 chroma order.  For the NV12M video format the roles are swapped
+ * (cb = start of UV, cr = cb + 1), so the same writes produce NV12. */
+static void copy_nv21_to_yuv420_888(const uint8_t *src, int src_w, int src_h,
+                                    int dst_w, int dst_h,
+                                    const android_ycbcr &dst)
+{
+    if (dst_w > src_w)
+        dst_w = src_w;
+    if (dst_h > src_h)
+        dst_h = src_h;
+    dst_w &= ~1;
+    dst_h &= ~1;
+    if (dst_w <= 0 || dst_h <= 0 || !dst.y || !dst.cb || !dst.cr ||
+        dst.ystride == 0 || dst.cstride == 0)
+        return;
 
-    memcpy(nv12, nv21, frameSize);
+    int crop_x = (src_w - dst_w) / 2;
+    int crop_y = (src_h - dst_h) / 2;
+    crop_x &= ~1;
+    crop_y &= ~1;
 
-    for (i = 0; i < frameSize / 2; i += 2) {
-        nv12[frameSize + i] = nv21[frameSize + i + 1]; // U
-        nv12[frameSize + i + 1] = nv21[frameSize + i]; // V
+    const uint8_t *src_y = src;
+    const uint8_t *src_vu = src + (size_t)src_w * src_h;
+    uint8_t *dst_y = (uint8_t *)dst.y;
+    uint8_t *dst_cb = (uint8_t *)dst.cb;
+    uint8_t *dst_cr = (uint8_t *)dst.cr;
+    const size_t chroma_step = dst.chroma_step ? dst.chroma_step : 1;
+
+    for (int row = 0; row < dst_h; ++row) {
+        memcpy(dst_y + (size_t)row * dst.ystride,
+               src_y + (size_t)(crop_y + row) * src_w + crop_x,
+               dst_w);
+    }
+
+    for (int row = 0; row < dst_h / 2; ++row) {
+        const uint8_t *vu = src_vu + (size_t)(crop_y / 2 + row) * src_w + crop_x;
+        uint8_t *cb = dst_cb + (size_t)row * dst.cstride;
+        uint8_t *cr = dst_cr + (size_t)row * dst.cstride;
+
+        for (int col = 0; col < dst_w / 2; ++col) {
+            cr[(size_t)col * chroma_step] = vu[2 * col];
+            cb[(size_t)col * chroma_step] = vu[2 * col + 1];
+        }
     }
 }
 
@@ -1583,18 +1667,43 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
         }
 
         uint8_t *buf = NULL;
+        android_ycbcr ycbcr;
+        bool yuv_output = false;
+        const int out_format = output_buffer.stream->format;
 
-        status_t lock_res = GraphicBufferMapper::get().lock(*output_buffer.buffer,
-                GRALLOC_USAGE_SW_WRITE_OFTEN, rect, (void **)&buf);
-        if (lock_res != NO_ERROR || !buf) {
-            ALOGE("failed to lock output buffer %p (frame %u): %d",
-                  output_buffer.buffer, request->frame_number, lock_res);
-            request_failed = true;
-            break;
+        /* YUV_420_888-family buffers must be locked through lockYCbCr():
+         * gralloc_lock() rejects framework YCbCr_420_888 handles, and
+         * IMPLEMENTATION_DEFINED resolves to the native multi-planar NV21M
+         * layout whose chroma plane is not reachable through the single
+         * pointer returned by lock(). */
+        if (out_format == HAL_PIXEL_FORMAT_YCbCr_420_888 ||
+            out_format == HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED ||
+            out_format == HAL_PIXEL_FORMAT_YCrCb_420_SP ||
+            out_format == HAL_PIXEL_FORMAT_EXYNOS_NV12M) {
+            status_t lock_res = GraphicBufferMapper::get().lockYCbCr(
+                    *output_buffer.buffer, GRALLOC_USAGE_SW_WRITE_OFTEN,
+                    rect, &ycbcr);
+            if (lock_res != NO_ERROR) {
+                ALOGE("failed to lock YUV output buffer %p (frame %u): %d",
+                      output_buffer.buffer, request->frame_number, lock_res);
+                request_failed = true;
+                break;
+            }
+            yuv_output = true;
+        } else {
+            status_t lock_res = GraphicBufferMapper::get().lock(
+                    *output_buffer.buffer, GRALLOC_USAGE_SW_WRITE_OFTEN,
+                    rect, (void **)&buf);
+            if (lock_res != NO_ERROR || !buf) {
+                ALOGE("failed to lock output buffer %p (frame %u): %d",
+                      output_buffer.buffer, request->frame_number, lock_res);
+                request_failed = true;
+                break;
+            }
         }
         buffers_locked++;
 
-        if (output_buffer.stream->format == HAL_PIXEL_FORMAT_BLOB) {
+        if (out_format == HAL_PIXEL_FORMAT_BLOB) {
             if (!wait_for(&adapter->jpeg_size, JPEG_CAPTURE_TIMEOUT_MS)) {
                 ALOGE("frame %u: timed out waiting for JPEG from HAL1",
                       request->frame_number);
@@ -1671,47 +1780,23 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
             Mutex::Autolock buffer_lock(hal1_buffer_lock);
             int crop_x, crop_y;
             yuv420sp_buffer *crop_buf = NULL;
-            unsigned char* nv12_buf;
 
-            if (output_buffer.stream->format == HAL_PIXEL_FORMAT_EXYNOS_NV12) {
-                /* NV12 for the video encoder: crop the NV21 preview
-                 * buffer to the stream size first, then swap the chroma
-                 * order.  Never convert or copy more than the preview
-                 * buffer holds or the stream buffer can take. */
-                int dst_w = output_buffer.stream->width;
-                int dst_h = output_buffer.stream->height;
+            if (yuv_output) {
+                /* YUV_420_888 / IMPLEMENTATION_DEFINED / YCrCb_420_SP:
+                 * write through the plane layout returned by lockYCbCr().
+                 * Guard against a HAL1 preview size that differs from the
+                 * configured stream size. */
+                int src_w = adapter->stream_width;
+                int src_h = adapter->stream_height;
+                size_t src_size = (size_t)adapter->buffer_size;
 
-                if (dst_w > adapter->stream_width)
-                    dst_w = adapter->stream_width;
-                if (dst_h > adapter->stream_height)
-                    dst_h = adapter->stream_height;
+                if (src_w > 0 && src_h > 0 &&
+                        (size_t)src_w * (size_t)src_h * 3 / 2 > src_size)
+                    src_h = (int)((size_t)src_size * 2 / ((size_t)src_w * 3)) & ~1;
 
-                get_crop_point(adapter->stream_width, adapter->stream_height,
-                               dst_w, dst_h, &crop_x, &crop_y);
-
-                crop_buf = yuv420sp_crop(adapter->buffer, adapter->stream_width, adapter->stream_height,
-                    crop_x, crop_y, dst_w, dst_h);
-
-                if (crop_buf) {
-                    nv12_buf = (unsigned char*)malloc(crop_buf->size);
-                    if (nv12_buf) {
-                        nv21_to_nv12(crop_buf->data, nv12_buf, dst_w, dst_h);
-                        memcpy(buf, nv12_buf, crop_buf->size);
-                        free(nv12_buf);
-                    } else {
-                        ALOGE("Failed to allocate NV12 conversion buffer\n");
-                        free(crop_buf->data);
-                        free(crop_buf);
-                        request_failed = true;
-                        break;
-                    }
-                    free(crop_buf->data);
-                    free(crop_buf);
-                } else {
-                    ALOGE("Failed to crop frame for video stream\n");
-                    request_failed = true;
-                    break;
-                }
+                copy_nv21_to_yuv420_888(adapter->buffer, src_w, src_h,
+                        output_buffer.stream->width,
+                        output_buffer.stream->height, ycbcr);
             } else if (output_buffer.stream->width < adapter->stream_width ||
                        output_buffer.stream->height < adapter->stream_height) {
                 get_crop_point(adapter->stream_width, adapter->stream_height,

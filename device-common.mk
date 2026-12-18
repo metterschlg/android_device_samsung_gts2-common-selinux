@@ -81,9 +81,11 @@ PRODUCT_PACKAGES += \
 # hw_get_module_by_class("camera", "legacy") finds it from inside the
 # adapter.  Any vendor-side copy entry that installs the blob as
 # camera.universal5433.so is removed by the filter-out at the END of this
-# file (it must run after the vendor inherit-product below, otherwise the
-# blob entries are not in PRODUCT_COPY_FILES yet; and it cannot be done in
-# Android.mk at all because PRODUCT_* variables are readonly there).
+# file.  The vendor makefile is pulled in with a plain include (not
+# inherit-product) so that its entries really are in PRODUCT_COPY_FILES
+# when the filter runs; inherit-product is deferred and would re-add the
+# blob after the filter.  The filter cannot be done in Android.mk at all
+# because PRODUCT_* variables are readonly there.
 PRODUCT_COPY_FILES += \
     vendor/samsung/gts2-common/proprietary/system/vendor/lib/hw/camera.universal5433.so:$(TARGET_COPY_OUT_VENDOR)/lib/hw/camera.legacy.universal5433.so
 
@@ -344,15 +346,24 @@ $(call inherit-product, hardware/samsung_slsi/exynos5/exynos5.mk)
 $(call inherit-product, hardware/samsung_slsi/exynos5433/exynos5433.mk)
 
 # Vendor
-$(call inherit-product, vendor/samsung/gts2-common/gts2-common-vendor.mk)
+#
+# NOTE: use a plain include here, NOT inherit-product.  inherit-product is
+# deferred: it only appends an @inherit: tag to PRODUCT_COPY_FILES and the
+# referenced makefile is imported (and its PRODUCT_COPY_FILES expanded) only
+# after this file has been parsed.  A filter-out at the end of this file
+# therefore cannot see any entry coming from the vendor makefile - which is
+# exactly why the Samsung HAL1 blob kept being installed as
+# camera.universal5433.so and shadowing the adapter.  Including the vendor
+# makefile directly makes its entries visible to the filter below.
+include vendor/samsung/gts2-common/gts2-common-vendor.mk
 
 # Camera - drop every vendor copy entry that installs the Samsung HAL1 blob
 # as camera.universal5433.so (any destination path: vendor/lib/hw,
-# system/vendor/lib/hw, ...).  This MUST stay BELOW the vendor
-# inherit-product above - the blob entries only exist in PRODUCT_COPY_FILES
-# after gts2-common-vendor.mk has been parsed.  It cannot move to Android.mk:
-# PRODUCT_* variables are .KATI_READONLY during Android.mk parsing, which
-# broke the build with "cannot assign to readonly variable".
+# system/vendor/lib/hw, ...).  This MUST stay BELOW the direct include of
+# gts2-common-vendor.mk above; with inherit-product the vendor entries would
+# only be expanded after this filter and would survive.  It cannot move to
+# Android.mk: PRODUCT_* variables are .KATI_READONLY during Android.mk
+# parsing, which broke the build with "cannot assign to readonly variable".
 #
 # The entry we re-added above (.../camera.universal5433.so ->
 # .../camera.legacy.universal5433.so) is NOT matched: the pattern matches the
