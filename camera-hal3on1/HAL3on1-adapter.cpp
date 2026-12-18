@@ -624,6 +624,16 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
     ALOGI("----------------------------");
     ALOGI("| Configuring streams:");
 
+    /* HAL1 produces one preview size for every output stream.  Select the
+     * largest requested output by area so a 16:9 video stream is never fed
+     * from a smaller 4:3 preview buffer (which would leave part of the
+     * encoder input uninitialized).  Video dimensions are tracked
+     * separately for HAL1's "video-size" parameter. */
+    int selected_width = 0;
+    int selected_height = 0;
+    int video_width = 0;
+    int video_height = 0;
+
     for (uint32_t i = 0; i < stream_config->num_streams; i++) {
         camera3_stream_t* stream = stream_config->streams[i];
         ALOGI("| p=%p  fmt=0x%.2x  type=%u  usage=0x%.8x  size=%4ux%-4u  buf_no=%u",
@@ -638,6 +648,7 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
         stream->max_buffers = 1;
 
         if (stream->stream_type == CAMERA3_STREAM_OUTPUT) {
+            const bool is_blob = (stream->format == HAL_PIXEL_FORMAT_BLOB);
 
             switch (stream->format) {
 
@@ -670,17 +681,7 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
                 /* The framework rejects a HAL format override for these
                  * formats (only IMPLEMENTATION_DEFINED may be overridden).
                  * Keep the requested format and fill the planes through
-                 * lockYCbCr() in process_capture_request().  They still
-                 * have to participate in preview size selection. */
-                {
-                    Mutex::Autolock l(hal1_buffer_lock);
-                    if (stream->width > adapter->stream_width &&
-                        stream->height > adapter->stream_height) {
-                        adapter->stream_width = stream->width;
-                        adapter->stream_height = stream->height;
-                        preview_params.setPreviewSize(stream->width, stream->height);
-                    }
-                }
+                 * lockYCbCr() in process_capture_request(). */
                 break;
 
             case HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED:
@@ -695,35 +696,38 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
                 stream->usage |= GRALLOC_USAGE_HW_TEXTURE;
                 if (stream->usage & GRALLOC_USAGE_VIDEO_ENCODER)
                     stream->format = HAL_PIXEL_FORMAT_EXYNOS_NV12M;
-
-                /* Both formats are served from the HAL1 preview stream,
-                 * so both must drive the preview size selection.  A
-                 * YCbCr_420_888-only session would otherwise leave
-                 * stream_width/height at 0 and allocate a 0-byte frame
-                 * buffer, which the preview callback would then overflow.
-                 * stream_width/height are protected by hal1_buffer_lock. */
-                {
-                    Mutex::Autolock l(hal1_buffer_lock);
-                    if (stream->width > adapter->stream_width &&
-                        stream->height > adapter->stream_height) {
-                        adapter->stream_width = stream->width;
-                        adapter->stream_height = stream->height;
-                        preview_params.setPreviewSize(stream->width, stream->height);
-                    }
-                }
                 break;
+            }
+
+            if (!is_blob) {
+                const int64_t area = (int64_t)stream->width * stream->height;
+                const int64_t selected_area =
+                        (int64_t)selected_width * selected_height;
+
+                if (area > selected_area) {
+                    selected_width = stream->width;
+                    selected_height = stream->height;
+                }
+                if ((stream->usage & GRALLOC_USAGE_VIDEO_ENCODER) &&
+                        area > (int64_t)video_width * video_height) {
+                    video_width = stream->width;
+                    video_height = stream->height;
+                }
             }
         }
     }
 
+    if (selected_width <= 0 || selected_height <= 0) {
+        ALOGE("No preview-sized output stream configured");
+        return -EINVAL;
+    }
+
     {
         Mutex::Autolock l(hal1_buffer_lock);
-        if (adapter->stream_width <= 0 || adapter->stream_height <= 0) {
-            ALOGE("No preview-sized output stream configured (%dx%d)",
-                  adapter->stream_width, adapter->stream_height);
-            return -EINVAL;
-        }
+        adapter->stream_width = selected_width;
+        adapter->stream_height = selected_height;
     }
+    preview_params.setPreviewSize(selected_width, selected_height);
     /* Buffer allocation is deferred until after set_parameters(): the HAL
      * may adjust the preview size, and allocating for the requested size
      * could leave the callback buffer too small (frames dropped) or make
@@ -751,7 +755,14 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
     preview_params.set("preview-frame-rate", "30");
     preview_params.set("preview-flip", "off");
     preview_params.set("preview-format", "nv21");
-    preview_params.set("video-size", "1920x1080");
+    if (video_width > 0 && video_height > 0) {
+        char video_size[32];
+        snprintf(video_size, sizeof(video_size), "%dx%d",
+                 video_width, video_height);
+        preview_params.set("video-size", video_size);
+    } else {
+        preview_params.set("video-size", "1920x1080");
+    }
     preview_params.set("whitebalance", "auto");
     preview_params.set("scene-mode", "auto");
     set_supported_focus_mode(preview_params, "auto");

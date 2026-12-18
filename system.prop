@@ -53,10 +53,22 @@ lockscreen.rot_override=true
 #media.stagefright.less-secure=1
 drm.service.enabled=true
 debug.sf.disable_backpressure=1
-# disable for QPR3 otherwise there's no sound
-# debug.stagefright.ccodec=0
-# debug.stagefright.omx_default_rank.sw-audio=1
-# debug.stagefright.omx_default_rank=0
+# Keep Codec2 available for audio: AOSP dropped the OMX software codecs in
+# QPR3, so forcing ccodec=0 leaves no AAC encoder and no sound.
+#
+# Video is different: the Exynos OMX AVC encoder is the only one that can
+# consume the Samsung camera HAL's NV12M buffers (the C2 software encoder
+# fails with "graphic view map err = 14").  Codec2 ranks are 8 for audio and
+# 512 for video, so an OMX rank of 100 makes OMX win for video while C2 keeps
+# audio.  OMX.Exynos.AVC.Encoder also carries rank="100" in media_codecs.xml
+# to make that choice explicit.
+#
+# c2inputsurface=0 makes CCodec::CreateInputSurface() return NULL, which in
+# turn makes MediaCodecList use the OMX builder that does not filter out OMX
+# video encoders.
+debug.stagefright.ccodec=4
+debug.stagefright.c2inputsurface=0
+debug.stagefright.omx_default_rank=100
 
 # Network
 # Define default initial receive window size in segments.

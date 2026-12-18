@@ -202,3 +202,20 @@
 
 # Wifi
 #/(vendor|system/vendor)/bin/hw/android\.hardware\.wifi@1\.0-service\.legacy              u:object_r:hal_wifi_default_exec:s0
+
+####################################
+# Exynos OMX (vendor copies)
+# The OMX service runs in the vendor linker namespace; these libraries are
+# mirrored from /system/lib into /vendor/lib (see device-common.mk) so the
+# SP-HAL loader can find them.  Label them as same-process HAL libraries so
+# both the codec service and system processes may dlopen() them.
+/(vendor|system/vendor)/lib/libstagefrighthw\.so          u:object_r:same_process_hal_file:s0
+/(vendor|system/vendor)/lib/libExynosOMX_Core\.so          u:object_r:same_process_hal_file:s0
+/(vendor|system/vendor)/lib/libExynosOMX_Resourcemanager\.so u:object_r:same_process_hal_file:s0
+/(vendor|system/vendor)/lib/libcsc\.so                     u:object_r:same_process_hal_file:s0
+/(vendor|system/vendor)/lib/libexynosv4l2\.so              u:object_r:same_process_hal_file:s0
+/(vendor|system/vendor)/lib/libion_exynos\.so              u:object_r:same_process_hal_file:s0
+/(vendor|system/vendor)/lib/libexynosutils\.so             u:object_r:same_process_hal_file:s0
+/(vendor|system/vendor)/lib/libexynosscaler\.so            u:object_r:same_process_hal_file:s0
+/(vendor|system/vendor)/lib/libexynosgscaler\.so           u:object_r:same_process_hal_file:s0
+/(vendor|system/vendor)/lib/omx(/.*)?                      u:object_r:same_process_hal_file:s0

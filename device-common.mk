@@ -100,9 +100,33 @@ PRODUCT_PACKAGES += \
     charger_res_images
 
 # Codecs
+#
+# The OMX service is a vendor process and loads SP-HALs through the vendor
+# linker namespace, which only searches /odm/lib and /vendor/lib.  The Exynos
+# OMX plugin (libstagefrighthw) and the component libraries are built into
+# /system/lib, so mirror them into /vendor/lib.  The prebuilt
+# libExynosOMX_Core.so from proprietary_vendor_samsung scans /vendor/lib/omx
+# for the OMX.Exynos.* components, hence the second copy below.
 PRODUCT_PACKAGES += \
     libExynosOMX_Core \
-    libstagefrighthw
+    libExynosOMX_Resourcemanager \
+    libstagefrighthw \
+    libcsc \
+    libexynosv4l2 \
+    libion_exynos \
+    libexynosutils \
+    libexynosscaler \
+    libexynosgscaler
+
+PRODUCT_COPY_FILES += \
+    $(TARGET_OUT_SHARED_LIBRARIES)/libstagefrighthw.so:$(TARGET_COPY_OUT_VENDOR)/lib/libstagefrighthw.so \
+    $(TARGET_OUT_SHARED_LIBRARIES)/libcsc.so:$(TARGET_COPY_OUT_VENDOR)/lib/libcsc.so \
+    $(TARGET_OUT_SHARED_LIBRARIES)/libexynosv4l2.so:$(TARGET_COPY_OUT_VENDOR)/lib/libexynosv4l2.so \
+    $(TARGET_OUT_SHARED_LIBRARIES)/libion_exynos.so:$(TARGET_COPY_OUT_VENDOR)/lib/libion_exynos.so \
+    $(TARGET_OUT_SHARED_LIBRARIES)/libexynosutils.so:$(TARGET_COPY_OUT_VENDOR)/lib/libexynosutils.so \
+    $(TARGET_OUT_SHARED_LIBRARIES)/libexynosscaler.so:$(TARGET_COPY_OUT_VENDOR)/lib/libexynosscaler.so \
+    $(TARGET_OUT_SHARED_LIBRARIES)/libexynosgscaler.so:$(TARGET_COPY_OUT_VENDOR)/lib/libexynosgscaler.so \
+    $(foreach f,$(wildcard vendor/samsung/gts2-common/proprietary/system/lib/omx/*.so),$(f):$(TARGET_COPY_OUT_VENDOR)/lib/omx/$(notdir $(f)))
 
 # Configstore
 PRODUCT_PROPERTY_OVERRIDES += \
@@ -229,8 +253,8 @@ PRODUCT_PACKAGES += \
     netutils-wrapper-1.0
 
 # OMX
-#PRODUCT_PACKAGES += \
-#    android.hardware.media.omx@1.0-service
+PRODUCT_PACKAGES += \
+    android.hardware.media.omx@1.0-service
 
 # Overlay
 DEVICE_PACKAGE_OVERLAYS += \

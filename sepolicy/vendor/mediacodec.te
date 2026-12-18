@@ -1,3 +1,13 @@
 #============= mediacodec ==============
 allow mediacodec default_android_vndservice:service_manager find;
 allow mediacodec sysfs:file r_file_perms;
+
+# The Exynos OMX plugin (libstagefrighthw) and its component libraries are
+# mirrored into /vendor/lib and /vendor/lib/omx so the vendor OMX service can
+# load them through its linker namespace.  Make sure the codec service can
+# dlopen() them whether they carry the default vendor_file label or the
+# same_process_hal_file label from file_contexts.
+allow mediacodec vendor_file:dir r_dir_perms;
+allow mediacodec vendor_file:file { read open getattr execute map };
+allow mediacodec same_process_hal_file:dir r_dir_perms;
+allow mediacodec same_process_hal_file:file { read open getattr execute map };
