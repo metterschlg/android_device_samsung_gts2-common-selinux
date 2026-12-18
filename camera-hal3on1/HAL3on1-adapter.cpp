@@ -521,6 +521,71 @@ static int camera3_initialize(const struct camera3_device *dev,
 static CameraParameters current_params[2];
 static CameraParameters previous_params[2];
 
+/* Return true if @value is present in a comma-separated HAL1 parameter
+ * list such as "auto,continuous-picture,fixed". */
+static bool hal1_list_contains(const char *list, const char *value)
+{
+    if (!list || !value || !*value)
+        return false;
+
+    const size_t value_len = strlen(value);
+    const char *entry = list;
+
+    while (*entry) {
+        const char *comma = strchr(entry, ',');
+        const size_t entry_len = comma ? (size_t)(comma - entry) : strlen(entry);
+
+        if (entry_len == value_len && !strncmp(entry, value, value_len))
+            return true;
+        if (!comma)
+            break;
+        entry = comma + 1;
+    }
+
+    return false;
+}
+
+/* Set a focus mode that the HAL1 implementation actually accepts.
+ *
+ * The front sensor on gts2 is fixed-focus and rejects "auto" (and the
+ * continuous modes).  Samsung's set_parameters() rejects the whole
+ * parameter set in that case, so video size/format changes from the same
+ * call are lost as well.  Fall back to a supported mode rather than
+ * letting the entire configuration fail. */
+static void set_supported_focus_mode(CameraParameters &params, const char *requested)
+{
+    const char *supported = params.get("focus-mode-values");
+
+    if (!supported || !*supported)
+        return;
+
+    if (hal1_list_contains(supported, requested)) {
+        params.set("focus-mode", requested);
+        return;
+    }
+
+    if (hal1_list_contains(supported, "fixed")) {
+        params.set("focus-mode", "fixed");
+        return;
+    }
+
+    if (hal1_list_contains(supported, "infinity")) {
+        params.set("focus-mode", "infinity");
+        return;
+    }
+
+    /* Last resort: use the first mode advertised by HAL1. */
+    const char *comma = strchr(supported, ',');
+    const size_t len = comma ? (size_t)(comma - supported) : strlen(supported);
+    char first_mode[32];
+
+    if (len > 0 && len < sizeof(first_mode)) {
+        memcpy(first_mode, supported, len);
+        first_mode[len] = '\0';
+        params.set("focus-mode", first_mode);
+    }
+}
+
 static int camera3_configure_streams(const struct camera3_device *dev, camera3_stream_configuration_t* stream_config)
 {
     Mutex::Autolock lock(hal3on1_lock);
@@ -689,7 +754,7 @@ static int camera3_configure_streams(const struct camera3_device *dev, camera3_s
     preview_params.set("video-size", "1920x1080");
     preview_params.set("whitebalance", "auto");
     preview_params.set("scene-mode", "auto");
-    preview_params.set("focus-mode", "auto");
+    set_supported_focus_mode(preview_params, "auto");
     preview_params.set("auto-exposure-lock", "false");
     preview_params.set("auto-whitebalance-lock", "false");
     preview_params.set("flash-mode", "off");
@@ -1373,7 +1438,7 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
             manual_focus = true;
             break;
         }
-        current_params.set("focus-mode", af_mode_str);
+        set_supported_focus_mode(current_params, af_mode_str);
     }
 
     if (cm.exists(ANDROID_CONTROL_EFFECT_MODE)) {
@@ -1615,6 +1680,23 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
         char jpeg_quality_str[4];
         snprintf(jpeg_quality_str, sizeof(jpeg_quality_str), "%d", jpeg_quality);
         current_params.set("jpeg-quality", jpeg_quality_str);
+    }
+
+    /* The Samsung HAL1 implementation derives the EXIF orientation from
+     * the "rotation" parameter.  Without forwarding
+     * ANDROID_JPEG_ORIENTATION every JPEG is written with rotation=0, so
+     * portrait shots keep the sensor's landscape orientation and appear
+     * rotated by 90 degrees. */
+    if (cm.exists(ANDROID_JPEG_ORIENTATION)) {
+        int32_t jpeg_orientation = cm.find(ANDROID_JPEG_ORIENTATION).data.i32[0];
+
+        if (jpeg_orientation >= 0 && jpeg_orientation < 360 &&
+                jpeg_orientation % 90 == 0) {
+            char jpeg_orientation_str[4];
+            snprintf(jpeg_orientation_str, sizeof(jpeg_orientation_str),
+                     "%d", jpeg_orientation);
+            current_params.set("rotation", jpeg_orientation_str);
+        }
     }
 
     if (cm.exists(ANDROID_LENS_FOCUS_DISTANCE) &&
