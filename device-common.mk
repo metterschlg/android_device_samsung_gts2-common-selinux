@@ -103,10 +103,18 @@ PRODUCT_PACKAGES += \
 #
 # The OMX service is a vendor process and loads SP-HALs through the vendor
 # linker namespace, which only searches /odm/lib and /vendor/lib.  The Exynos
-# OMX plugin (libstagefrighthw) and the component libraries are built into
-# /system/lib, so mirror them into /vendor/lib.  The prebuilt
-# libExynosOMX_Core.so from proprietary_vendor_samsung scans /vendor/lib/omx
-# for the OMX.Exynos.* components, hence the second copy below.
+# OMX plugin (libstagefrighthw) and its dependencies are built from source
+# into /system/lib, so they must be mirrored into /vendor/lib as well.
+#
+# The mirroring is done by the exynos-omx-vendor-libs phony package (see
+# omx/Android.mk).  It CANNOT be done with PRODUCT_COPY_FILES: product
+# makefiles are expanded during product config parsing (product_config.mk,
+# included from envsetup.mk) before envsetup.mk defines any TARGET_OUT_*
+# output path, so $(TARGET_OUT_SHARED_LIBRARIES) expands to nothing there
+# and ninja dies with
+#   error: ninja: '/libcsc.so', needed by
+#   'out/target/product/gts28ltexx/system/vendor/lib/libcsc.so', missing
+#   and no known rule to make it
 PRODUCT_PACKAGES += \
     libExynosOMX_Core \
     libExynosOMX_Resourcemanager \
@@ -116,16 +124,14 @@ PRODUCT_PACKAGES += \
     libion_exynos \
     libexynosutils \
     libexynosscaler \
-    libexynosgscaler
+    libexynosgscaler \
+    exynos-omx-vendor-libs
 
+# The prebuilt libExynosOMX_Core.so from proprietary_vendor_samsung scans
+# /vendor/lib/omx for the OMX.Exynos.* components, so copy the prebuilt
+# component blobs there, too.  These have plain source-tree paths, so
+# PRODUCT_COPY_FILES is fine for them.
 PRODUCT_COPY_FILES += \
-    $(TARGET_OUT_SHARED_LIBRARIES)/libstagefrighthw.so:$(TARGET_COPY_OUT_VENDOR)/lib/libstagefrighthw.so \
-    $(TARGET_OUT_SHARED_LIBRARIES)/libcsc.so:$(TARGET_COPY_OUT_VENDOR)/lib/libcsc.so \
-    $(TARGET_OUT_SHARED_LIBRARIES)/libexynosv4l2.so:$(TARGET_COPY_OUT_VENDOR)/lib/libexynosv4l2.so \
-    $(TARGET_OUT_SHARED_LIBRARIES)/libion_exynos.so:$(TARGET_COPY_OUT_VENDOR)/lib/libion_exynos.so \
-    $(TARGET_OUT_SHARED_LIBRARIES)/libexynosutils.so:$(TARGET_COPY_OUT_VENDOR)/lib/libexynosutils.so \
-    $(TARGET_OUT_SHARED_LIBRARIES)/libexynosscaler.so:$(TARGET_COPY_OUT_VENDOR)/lib/libexynosscaler.so \
-    $(TARGET_OUT_SHARED_LIBRARIES)/libexynosgscaler.so:$(TARGET_COPY_OUT_VENDOR)/lib/libexynosgscaler.so \
     $(foreach f,$(wildcard vendor/samsung/gts2-common/proprietary/system/lib/omx/*.so),$(f):$(TARGET_COPY_OUT_VENDOR)/lib/omx/$(notdir $(f)))
 
 # Configstore
