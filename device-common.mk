@@ -119,6 +119,14 @@ PRODUCT_PACKAGES += \
     libExynosOMX_Core \
     libExynosOMX_Resourcemanager \
     libstagefrighthw \
+    libOMX.Exynos.AVC.Decoder \
+    libOMX.Exynos.AVC.Encoder \
+    libOMX.Exynos.HEVC.Decoder \
+    libOMX.Exynos.MPEG4.Decoder \
+    libOMX.Exynos.MPEG4.Encoder \
+    libOMX.Exynos.VP8.Decoder \
+    libOMX.Exynos.VP8.Encoder \
+    libOMX.Exynos.WMV.Decoder \
     libcsc \
     libexynosv4l2 \
     libion_exynos \
@@ -127,12 +135,20 @@ PRODUCT_PACKAGES += \
     libexynosgscaler \
     exynos-omx-vendor-libs
 
-# The prebuilt libExynosOMX_Core.so from proprietary_vendor_samsung scans
-# /vendor/lib/omx for the OMX.Exynos.* components, so copy the prebuilt
-# component blobs there, too.  These have plain source-tree paths, so
-# PRODUCT_COPY_FILES is fine for them.
-PRODUCT_COPY_FILES += \
-    $(foreach f,$(wildcard vendor/samsung/gts2-common/proprietary/system/lib/omx/*.so),$(f):$(TARGET_COPY_OUT_VENDOR)/lib/omx/$(notdir $(f)))
+# The OMX components must come from hardware/samsung_slsi/openmax, not from
+# proprietary_vendor_samsung.  The prebuilt blobs are linked against an old
+# libion_exynos that exported the exynos_ion_* API; the source-built
+# libion_exynos has no such symbols, so every prebuilt component that uses
+# them fails to load:
+#
+#   dlopen failed: cannot locate symbol "exynos_ion_free_handle"
+#     referenced by "/system/lib/omx/libOMX.Exynos.AVC.Encoder.so"
+#
+# libstagefrighthw scans /system/lib/omx (EXYNOS_OMX_INSTALL_PATH), so the
+# prebuilt copies installed there by find-vendor-blobs would shadow our
+# source-built components.  They are filtered out at the end of this file;
+# exynos-omx-vendor-libs also mirrors the source-built components into the
+# vendor OMX directory for the prebuilt OMX core.
 
 # Configstore
 PRODUCT_PROPERTY_OVERRIDES += \
@@ -410,4 +426,17 @@ PRODUCT_COPY_FILES := $(filter-out \
     %camera.universal5433.so:$(TARGET_COPY_OUT_VENDOR)/lib/hw/camera.universal5433.so \
     %camera.universal5433.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/camera.universal5433.so \
     %camera.universal5433.so:$(TARGET_COPY_OUT_ODM)/lib/hw/camera.universal5433.so, \
+    $(PRODUCT_COPY_FILES))
+
+# OMX - drop the prebuilt OMX component blobs.  The vendor makefile copies
+# proprietary/system/lib/omx/*.so over /system/lib/omx, which is exactly the
+# directory the source-built libstagefrighthw scans, so the prebuilt blobs
+# (which cannot resolve exynos_ion_* against the current libion_exynos) would
+# shadow the working source-built components.  The same blobs must not be
+# mirrored into the vendor OMX directory either; exynos-omx-vendor-libs
+# installs the source-built components there instead.
+PRODUCT_COPY_FILES := $(filter-out \
+    vendor/samsung/gts2-common/proprietary/system/lib/omx/%:system/lib/omx/% \
+    vendor/samsung/gts2-common/proprietary/system/lib/omx/%:$(TARGET_COPY_OUT_VENDOR)/lib/omx/% \
+    %:$(TARGET_COPY_OUT_VENDOR)/lib/omx/%, \
     $(PRODUCT_COPY_FILES))

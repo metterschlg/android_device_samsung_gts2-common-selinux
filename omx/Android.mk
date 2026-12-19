@@ -53,20 +53,41 @@ exynos_omx_mirror_libs := \
     libexynosscaler.so \
     libexynosgscaler.so
 
+# OMX components built from hardware/samsung_slsi/openmax.  They are also
+# mirrored into the vendor OMX directory so that either the source-built
+# libExynosOMX_Core (which scans /system/lib/omx) or the prebuilt one (which
+# scans /vendor/lib/omx) picks up the source-built components.  The prebuilt
+# proprietary/system/lib/omx blobs must not be used: they need the legacy
+# exynos_ion_* symbols that the current libion_exynos no longer exports.
+exynos_omx_components := \
+    libOMX.Exynos.AVC.Decoder.so \
+    libOMX.Exynos.AVC.Encoder.so \
+    libOMX.Exynos.HEVC.Decoder.so \
+    libOMX.Exynos.MPEG4.Decoder.so \
+    libOMX.Exynos.MPEG4.Encoder.so \
+    libOMX.Exynos.VP8.Decoder.so \
+    libOMX.Exynos.VP8.Encoder.so \
+    libOMX.Exynos.WMV.Decoder.so
+
 include $(CLEAR_VARS)
 
 LOCAL_MODULE := exynos-omx-vendor-libs
 LOCAL_MODULE_TAGS := optional
 
 LOCAL_ADDITIONAL_DEPENDENCIES := \
-    $(addprefix $(TARGET_OUT_SHARED_LIBRARIES)/,$(exynos_omx_mirror_libs))
+    $(addprefix $(TARGET_OUT_SHARED_LIBRARIES)/,$(exynos_omx_mirror_libs)) \
+    $(addprefix $(TARGET_OUT_SHARED_LIBRARIES)/omx/,$(exynos_omx_components))
 
 LOCAL_POST_INSTALL_CMD := \
-    $(hide) mkdir -p $(TARGET_OUT_VENDOR_SHARED_LIBRARIES) \
+    $(hide) mkdir -p $(TARGET_OUT_VENDOR_SHARED_LIBRARIES)/omx \
     $(foreach l,$(exynos_omx_mirror_libs),\
         && echo "Mirror: $(TARGET_OUT_VENDOR_SHARED_LIBRARIES)/$(l)" \
-        && cp -f $(TARGET_OUT_SHARED_LIBRARIES)/$(l) $(TARGET_OUT_VENDOR_SHARED_LIBRARIES)/$(l))
+        && cp -f $(TARGET_OUT_SHARED_LIBRARIES)/$(l) $(TARGET_OUT_VENDOR_SHARED_LIBRARIES)/$(l)) \
+    $(foreach l,$(exynos_omx_components),\
+        && echo "Mirror OMX component: $(TARGET_OUT_VENDOR_SHARED_LIBRARIES)/omx/$(l)" \
+        && cp -f $(TARGET_OUT_SHARED_LIBRARIES)/omx/$(l) $(TARGET_OUT_VENDOR_SHARED_LIBRARIES)/omx/$(l))
 
 include $(BUILD_PHONY_PACKAGE)
 
 exynos_omx_mirror_libs :=
+exynos_omx_components :=

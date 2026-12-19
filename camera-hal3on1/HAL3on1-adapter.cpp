@@ -586,6 +586,12 @@ static void set_supported_focus_mode(CameraParameters &params, const char *reque
     }
 }
 
+/* True if the HAL1 parameter dump advertises @mode in focus-mode-values. */
+static bool is_focus_mode_supported(CameraParameters &params, const char *mode)
+{
+    return hal1_list_contains(params.get("focus-mode-values"), mode);
+}
+
 static int camera3_configure_streams(const struct camera3_device *dev, camera3_stream_configuration_t* stream_config)
 {
     Mutex::Autolock lock(hal3on1_lock);
@@ -1039,6 +1045,26 @@ static bool wait_for(std::atomic<int> *flag, int timeout_ms)
     return true;
 }
 
+/* take_picture() stops preview on some HAL1 implementations, but the
+ * Samsung Exynos HAL1 on these devices keeps streaming.  Calling
+ * start_preview() while it is still running fails with
+ *   state(4:PREVIEW_RUNNING->4:PREVIEW_RUNNING) is INVALID
+ * so first give an already-running preview a chance to deliver a frame
+ * and only restart it when no frame arrives. */
+static void restart_preview_if_needed(adapter_camera3_device_t *adapter,
+                                      camera_device_t *hal1_device,
+                                      const char *context)
+{
+    adapter->preview_frame_ready.store(0, std::memory_order_release);
+
+    if (wait_for(&adapter->preview_frame_ready, 250))
+        return;
+
+    int rc = HAL1_CALL(hal1_device, start_preview);
+    if (rc != NO_ERROR)
+        ALOGE("failed to restart HAL1 preview after %s: %d", context, rc);
+}
+
 void get_crop_point(int src_width, int src_height, int crop_width, int crop_height, int* crop_x, int* crop_y)
 {
     if (crop_width > src_width ||
@@ -1445,8 +1471,15 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
             strcpy(af_mode_str, "edof");
             break;
         case ANDROID_CONTROL_AF_MODE_OFF:
+            /* "manual" is not a real HAL1 focus mode on most Samsung
+             * sensors.  Only take the manual-focus path when the HAL
+             * advertises it; otherwise set_supported_focus_mode() below
+             * falls back to fixed/infinity and the later
+             * ANDROID_LENS_FOCUS_DISTANCE block must not force "manual"
+             * back in (that makes the whole set_parameters() call fail
+             * with checkFocusMode on the fixed-focus front sensor). */
             strcpy(af_mode_str, "manual");
-            manual_focus = true;
+            manual_focus = is_focus_mode_supported(current_params, "manual");
             break;
         }
         set_supported_focus_mode(current_params, af_mode_str);
@@ -1715,6 +1748,8 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
         float focus_distance = cm.find(ANDROID_LENS_FOCUS_DISTANCE).data.f[0];
         char focus_distance_str[16];
 
+        /* Only reachable when focus-mode-values contains "manual"; see
+         * the AF_MODE_OFF handling above. */
         current_params.set("focus-mode", "manual");
         snprintf(focus_distance_str, sizeof(focus_distance_str), "%.1f", focus_distance);
         current_params.set("manual-focus-pos-type", "3");
@@ -1878,15 +1913,10 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
 
             HAL1_CALL(hal1_device, disable_msg_type, CAMERA_MSG_COMPRESSED_IMAGE);
 
-            /* HAL1 stops preview when take_picture() is called.  Restart
-             * it, otherwise no further CAMERA_MSG_PREVIEW_FRAME callbacks
-             * are delivered and every later request would time out
-             * waiting for a frame. */
-            adapter->preview_frame_ready = 0;
-            int restart_rc = HAL1_CALL(hal1_device, start_preview);
-            if (restart_rc != NO_ERROR)
-                ALOGE("failed to restart HAL1 preview after still capture: %d",
-                      restart_rc);
+            /* HAL1 may stop preview when take_picture() is called.
+             * Restart it if no frame arrives; a no-op on Exynos, which
+             * keeps preview running. */
+            restart_preview_if_needed(adapter, hal1_device, "still capture");
         } else {
             /* HAL1 stops preview when take_picture() is called, so a
              * still-capture request cannot wait for a fresh frame for its
@@ -1967,15 +1997,11 @@ static int camera3_process_capture_request(const camera3_device_t* device, camer
 
     if (request_failed) {
         adapter->jpeg_size = 0;
-        /* If take_picture() was issued, HAL1 stopped the preview; restart
-         * it or every subsequent request would time out. */
-        if (still_capture_triggered) {
-            adapter->preview_frame_ready = 0;
-            int restart_rc = HAL1_CALL(hal1_device, start_preview);
-            if (restart_rc != NO_ERROR)
-                ALOGE("failed to restart HAL1 preview after failed still capture: %d",
-                      restart_rc);
-        }
+        /* If take_picture() was issued, HAL1 may have stopped the
+         * preview; restart it or every subsequent request would time out. */
+        if (still_capture_triggered)
+            restart_preview_if_needed(adapter, hal1_device,
+                                      "failed still capture");
 
         /* Unlock the buffers we locked; the framework reclaims them
          * after CAMERA3_MSG_ERROR / ERROR_REQUEST. */
