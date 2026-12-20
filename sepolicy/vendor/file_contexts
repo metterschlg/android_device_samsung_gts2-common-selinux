@@ -210,10 +210,12 @@
 # SP-HAL loader can find them.  Label them as same-process HAL libraries so
 # both the codec service and system processes may dlopen() them.
 /(vendor|system/vendor)/lib/libstagefrighthw\.so          u:object_r:same_process_hal_file:s0
+/(vendor|system/vendor)/lib/libstagefright_foundation\.so u:object_r:same_process_hal_file:s0
 /(vendor|system/vendor)/lib/libExynosOMX_Core\.so          u:object_r:same_process_hal_file:s0
 /(vendor|system/vendor)/lib/libExynosOMX_Resourcemanager\.so u:object_r:same_process_hal_file:s0
 /(vendor|system/vendor)/lib/libcsc\.so                     u:object_r:same_process_hal_file:s0
 /(vendor|system/vendor)/lib/libexynosv4l2\.so              u:object_r:same_process_hal_file:s0
+/(vendor|system/vendor)/lib/libion\.so                     u:object_r:same_process_hal_file:s0
 /(vendor|system/vendor)/lib/libion_exynos\.so              u:object_r:same_process_hal_file:s0
 /(vendor|system/vendor)/lib/libexynosutils\.so             u:object_r:same_process_hal_file:s0
 /(vendor|system/vendor)/lib/libexynosscaler\.so            u:object_r:same_process_hal_file:s0

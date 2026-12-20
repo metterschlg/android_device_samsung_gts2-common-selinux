@@ -119,6 +119,7 @@ PRODUCT_PACKAGES += \
     libExynosOMX_Core \
     libExynosOMX_Resourcemanager \
     libstagefrighthw \
+    libstagefright_foundation \
     libOMX.Exynos.AVC.Decoder \
     libOMX.Exynos.AVC.Encoder \
     libOMX.Exynos.HEVC.Decoder \
@@ -135,6 +136,15 @@ PRODUCT_PACKAGES += \
     libexynosgscaler \
     exynos-omx-vendor-libs
 
+# libstagefrighthw is an ordinary system library and is linked against the
+# platform-only libstagefright_foundation and libion.  A vendor OMX service
+# cannot resolve those from /system/lib (its linker namespace only searches
+# /vendor/lib), so the plugin never loads and IOmxStore exposes no
+# OMX.Exynos.* components at all.  MediaCodecList then falls back to
+# c2.android.avc.encoder, which cannot map the camera HAL's NV12M buffers
+# ("C2SoftAvcEnc: graphic view map err = 14"), so recordings stay at 0:00.
+# Both libraries are therefore included in the vendor mirror below.
+#
 # The OMX components must come from hardware/samsung_slsi/openmax, not from
 # proprietary_vendor_samsung.  The prebuilt blobs are linked against an old
 # libion_exynos that exported the exynos_ion_* API; the source-built

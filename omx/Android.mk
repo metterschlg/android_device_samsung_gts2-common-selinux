@@ -44,10 +44,23 @@ LOCAL_PATH := $(call my-dir)
 # copies end up in the system image, exactly where the file_contexts
 # entries added for the vendor mirror expect them.)
 
+# libstagefright_foundation and libion are needed by libstagefrighthw and
+# the source-built OMX components.  They are normal platform libraries, so
+# they only exist in /system/lib unless mirrored here; without them the
+# vendor OMX service cannot dlopen the plugin and no Exynos encoder is
+# registered (leaving only the unusable C2 software AVC encoder).
+#
+# libExynosOMX_Resourcemanager is mirrored as well so the source-built
+# components are paired with the source-built resource manager instead of
+# the older proprietary copy (the prebuilt core itself is kept: it scans
+# /vendor/lib/omx, which is exactly where these components are installed).
 exynos_omx_mirror_libs := \
     libstagefrighthw.so \
+    libstagefright_foundation.so \
+    libExynosOMX_Resourcemanager.so \
     libcsc.so \
     libexynosv4l2.so \
+    libion.so \
     libion_exynos.so \
     libexynosutils.so \
     libexynosscaler.so \
