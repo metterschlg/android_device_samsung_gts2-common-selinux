@@ -1,0 +1,6 @@
+# HAL3on1 adapter runtime configuration (see device-common.mk and
+# camera-hal3on1/HAL3on1-adapter.cpp init()).  These used to fall back to
+# default_prop, which the camera provider (hal_camera_default) may not
+# read, so the adapter always ran with its built-in defaults and logged
+# "Access denied finding property persist.camera.hal3on1.*".
+persist.camera.hal3on1.    u:object_r:hal3on1_prop:s0
