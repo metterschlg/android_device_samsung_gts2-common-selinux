@@ -1,0 +1,70 @@
+#============= hal_camera_default ==============
+# HAL3on1: android.hardware.camera.provider@2.5-service (and with it the
+# adapter and the Samsung HAL1 blob) runs in the hal_camera_default domain,
+# not in cameraserver like on the old passthrough setup.
+#
+# Access to video/camera/ION device nodes is already granted through the
+# hal_camera attribute (system/sepolicy/public/hal_camera.te), binder use
+# through binder_use(hal_camera_server). Rules below are ported from the old
+# cameraserver.te policy plus what the exynos HAL1 blob needs.
+#
+# Expect more denials on first boot: run permissive, exercise the camera and
+# extend this file with audit2allow - do not blindly copy the old broad
+# "cameraserver device:chr_file rw_file_perms" / "vendor_file:file rx_file_perms"
+# rules (the latter violates the hal_camera_server execute neverallow).
+allow hal_camera_default sysfs:file r_file_perms;
+allow hal_camera_default sysfs:dir search;
+allow hal_camera_default media_rw_data_file:dir search;
+allow hal_camera_default vendor_firmware_file:dir search;
+allow hal_camera_default vendor_firmware_file:file r_file_perms;
+
+# HAL3on1: the adapter allocates its callback/preview heaps through
+# memfd_create() (persist.camera.hal3on1.use_memfd=1).  Memfd inodes are
+# tmpfs files, so without a tmpfs_domain() type transition they stay
+# labeled "tmpfs" and mmap() fails with EACCES for this domain:
+#
+#   Error: Failed to mmap 2560 bytes (fd 10): Permission denied
+#   ExynosCamera: startPreview: m_getMemoryCb(2560) fail
+#
+# That aborts HAL1 startPreview(), no CAMERA_MSG_PREVIEW_FRAME is ever
+# delivered, every request times out and the camera app stays black.
+# Give hal_camera_default its own tmpfs type, like cameraserver and
+# hal_graphics_allocator_default already have.
+type hal_camera_default_tmpfs, file_type;
+tmpfs_domain(hal_camera_default)
+
+# HAL3on1: the adapter (and camera.device@3.x-impl's HandleImporter) locks
+# camera3 output buffers through libui's GraphicBufferMapper.  Resolving the
+# graphics mapper goes through hwservicemanager (AIDL IMapper probe, then
+# HIDL mapper@4.0/3.0/2.x), which enforces the hwservice_manager find
+# permission.  hal_camera_default is not a mapper client domain, so every
+# lookup is denied:
+#
+#   avc: denied { find } for interface=android.hardware.graphics.mapper::IMapper
+#        scontext=u:r:hal_camera_default:s0
+#        tcontext=u:object_r:hal_graphics_mapper_hwservice:s0
+#        tclass=hwservice_manager permissive=0
+#
+# GraphicBufferMapper's constructor then LOG_ALWAYS_FATALs with
+# "gralloc-mapper is missing", SIGABRT-ing the camera provider on the
+# first process_capture_request (camera app stays black, provider
+# crash-loops while the app retries).
+#
+# Only mapper@2.1 passthrough (32-bit) exists on this device (see
+# manifest.xml) - the exact same service surfaceflinger and system_server
+# resolve successfully (they do have find access).  Note the follow-up
+# denial from the AIDL probe (find on hal_graphics_allocator_service via
+# servicemanager) is harmless log noise: no AIDL allocator/mapper is
+# declared on this device, libui falls through to the HIDL path either way.
+allow hal_camera_default hal_graphics_mapper_hwservice:hwservice_manager find;
+
+# HAL3on1 runtime knobs (persist.camera.hal3on1.*, set in device-common.mk
+# and read in the adapter's init()).  Without a labeling rule they fall
+# back to default_prop, which vendor domains may not read:
+#
+#   avc: denied { read } for name="u:object_r:default_prop:s0"
+#        scontext=u:r:hal_camera_default:s0 tclass=file
+#
+# Labeling is done in sepolicy/vendor/property_contexts.
+type hal3on1_prop, property_type;
+get_prop(hal_camera_default, hal3on1_prop)
